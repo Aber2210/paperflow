@@ -8,6 +8,7 @@ import { pumpDigest, saveBrief, digestCounts } from './digest.mjs';
 import { startRun, activeRuns, fallbackStaleWaiting } from '../pipeline/engine.mjs';
 import { mode, routeFor, llmCall, createAgentTask, validateResult } from '../llm/index.mjs';
 import { getPrompt, fill } from '../skills.mjs';
+import { scheduleDue } from './schedule.mjs';
 
 const pad = (n) => String(n).padStart(2, '0');
 const localDay = (d = new Date()) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
@@ -291,7 +292,7 @@ async function tick() {
   // 等待 Agent 的运行若长期无人领取（且当前无 Agent 会话/无强制 agent），自动交还 provider 继续（见 engine.fallbackStaleWaiting）
   try { fallbackStaleWaiting(); } catch (e) { console.error('[tracker] fallback', e.message); }
   if (!s.enabled) return;
-  const [hh, mm] = String(s.time || '09:00').split(':').map(Number); const nowD = new Date(); const due = new Date(nowD); due.setHours(hh || 9, mm || 0, 0, 0);
+  const nowD = new Date(); const due = scheduleDue(s.time, nowD);
   const last = getSetting('tracker.lastScanAt', null);
   if (nowD >= due && (!last || new Date(last) < due)) await runScan({});
 }

@@ -11,6 +11,11 @@ const OUT = process.env.PF_OUT_DIR ? path.resolve(process.env.PF_OUT_DIR) : path
 const WORK = process.env.PF_WORK ? path.join(process.env.PF_WORK, 'live-llm') : path.join(os.tmpdir(), 'paperflow-live', 'llm-' + process.pid);
 fs.mkdirSync(WORK, { recursive: true });
 fs.mkdirSync(OUT, { recursive: true });
+// providers.mjs → http.mjs → db.mjs：先设隔离数据目录，避免在仓库内创建 data/
+fs.mkdirSync(path.join(WORK, 'data'), { recursive: true });
+fs.mkdirSync(path.join(WORK, 'tmp'), { recursive: true });
+process.env.PAPERFLOW_DATA = path.join(WORK, 'data');
+process.env.PAPERFLOW_TMP = path.join(WORK, 'tmp');
 
 const out = { at: new Date().toISOString(), probe: 'live-llm', checks: {}, detail: {}, pass: false };
 const setCheck = (name, ok, info) => { out.checks[name] = !!ok; if (info !== undefined) out.detail[name] = info; };

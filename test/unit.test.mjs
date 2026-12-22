@@ -13,6 +13,7 @@ import { unpackSource } from '../server/ingest/tex.mjs';
 import { mdBlocks, inlineRuns, docxFromMarkdown, xmlOk } from '../server/export/ooxml.mjs';
 import { tok, cut, BM25 } from '../server/pipeline/compiler.mjs';
 import { softenText } from '../server/llm/providers.mjs';
+import { scheduleDue } from '../server/tracker/schedule.mjs';
 import { db } from '../server/db.mjs';
 
 // 收尾：关闭 SQLite 连接并清理临时目录（不触碰仓库内 paperflow/data）
@@ -166,4 +167,20 @@ test('providers: softenText 软化触发内容审核的数学术语，其余文�
   assert.equal(softenText('injective dimension'), 'injective dimension');
   assert.equal(softenText('內射'), '單射');
   assert.equal(softenText(null), '');
+});
+
+test('tracker: scheduleDue 保留 00 点并回退非法时间（BL-46）', () => {
+  const at = (h, m) => new Date(2026, 11, 22, h, m, 0, 0);
+  const due = scheduleDue('00:30', at(8, 0));
+  assert.equal(due.getHours(), 0);
+  assert.equal(due.getMinutes(), 30);
+  assert.ok(at(8, 0) >= due);
+  assert.ok(at(0, 29) < due);
+  assert.equal(scheduleDue('09:05', at(8, 0)).getHours(), 9);
+  assert.equal(scheduleDue('09:05', at(8, 0)).getMinutes(), 5);
+  assert.equal(scheduleDue('bad', at(8, 0)).getHours(), 9);
+  assert.equal(scheduleDue('bad', at(8, 0)).getMinutes(), 0);
+  assert.equal(scheduleDue('', at(8, 0)).getHours(), 9);
+  assert.equal(scheduleDue('25:70', at(8, 0)).getHours(), 9);
+  assert.equal(scheduleDue('25:70', at(8, 0)).getMinutes(), 0);
 });

@@ -25,12 +25,13 @@ out.parseOpenAlex = ['https://openalex.org/W2741809807', 'https://api.openalex.o
   dbm.setSetting('tracker.cursor', null);
   dbm.setSetting('tracker.lastScanAt', null);
   dbm.setSetting('tracker.lastScan', null);
-  dbm.setSetting('tracker.schedule', { enabled: true, time: '00:00', lookbackDays: 21, progressFeed: false, github: false, hubs: false, eventDiscovery: false });
+  dbm.setSetting('tracker.schedule', { enabled: true, time: '00:30', lookbackDays: 21, progressFeed: false, github: false, hubs: false, eventDiscovery: false });
   const realFetch = globalThis.fetch;
   globalThis.fetch = async () => { throw new Error('stub-offline'); };
-  // tick 的到期判定依赖本地时刻（time='00:00' 在 09:00 前不会触发）：把“现在”固定在当天 12:00，避免 CI 在不同时区/时刻运行导致漏扫
+  // tick 的到期判定依赖本地时刻：把“现在”固定在当天 08:00，而调度时间设为 00:30——
+  // 既消除 CI 在 09:00 前运行导致漏扫的时刻依赖，也回归 BL-46（旧实现 hh || 9 会把 00:30 改写成 09:30，08:00 时不应到期）
   const realDate = globalThis.Date;
-  const fixedNow = new realDate(); fixedNow.setHours(12, 0, 0, 0);
+  const fixedNow = new realDate(); fixedNow.setHours(8, 0, 0, 0);
   class FixedDate extends realDate {
     constructor(...a) { if (a.length === 0) super(fixedNow.getTime()); else super(...a); }
     static now() { return fixedNow.getTime(); }

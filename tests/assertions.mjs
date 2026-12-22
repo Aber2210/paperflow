@@ -223,7 +223,7 @@ export const validators = {
     T.ok('api_get_compat', a.get_next_compat === true);
     T.ok('api_events_filtered', a.post_event_status === 200 && a.event_sources_filtered === true && Array.isArray(a.ledger_hit_sources) && a.ledger_hit_sources.length === 1 && a.ledger_hit_sources[0].url === 'https://example.org/ref');
     const n = j.npm_test || {};
-    T.ok('unit_test_sealed', n.had_data_dir_before === false && n.data_dir_created === false && n.status === 0 && n.pass === 13 && n.fail === 0);
+    T.ok('unit_test_sealed', n.had_data_dir_before === false && n.data_dir_created === false && n.status === 0 && n.pass === 14 && n.fail === 0);
   },
   'p-ingest.mjs'(j, T) {
     T.eq('error', j.dedup_error, undefined);
