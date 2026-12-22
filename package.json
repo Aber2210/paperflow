@@ -10,7 +10,7 @@
   "scripts": {
     "dev": "vite web",
     "build": "vite build web",
-    "start": "node --no-warnings server/index.mjs",
+    "start": "node --disable-warning=ExperimentalWarning server/index.mjs",
     "bridge": "node scripts/agent-bridge.mjs",
     "smoke": "node scripts/smoke.mjs",
     "test": "node --test test/unit.test.mjs test/routes.test.mjs",

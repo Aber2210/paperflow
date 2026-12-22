@@ -13,7 +13,7 @@ npm run build        # 构建前端到 web/dist
 npm start            # 启动 http://127.0.0.1:3000（端口占用时自动递增）
 ```
 
-要求：Node ≥ 22.5（内置 `node:sqlite`，启动脚本已带 `--no-warnings`）。无任何外部数据库。
+要求：Node ≥ 22.5（内置 `node:sqlite`；启动脚本使用 `--disable-warning=ExperimentalWarning` 只静默该实验 API 告警，其余告警保留）。无任何外部数据库。
 
 ## 页面
 
@@ -133,6 +133,23 @@ S1–S5 搜的是「**机构署名的论文**」。但 2026 年「AI 攻克开�
 | `scripts/shots.mjs` | 无头 Edge (CDP) 逐页截图 + 控制台错误收集 |
 | `scripts/tex-check.mjs` | TeX 解析自检（摘要、数学符号、交叉引用） |
 | `scripts/peek.mjs` | 打印任意 API 响应结构 |
+
+## 边界与限制
+
+- **本机单用户、无登录鉴权**：服务只监听 `127.0.0.1`，依赖 Host 白名单（防 DNS rebinding）、跨站 `Sec-Fetch-Site`/`Origin` 校验与 CSP；不要暴露到公网，也不要多人共用。
+- **备份是显式手动操作**：全库备份只在点击「下载全库备份」或请求 `GET /api/backup` 时生成（独立 worker 进程打包 + `paperflow.sqlite` 快照 + 凭据脱敏），系统不做定时备份；恢复按 zip 内 `RESTORE.md` / `restore.mjs` 执行。
+- **Agent 模式需外部领取**：未配置可用模型时，运行停在 `waiting_agent`，需由 `scripts/agent-bridge.mjs`、`POST /api/agent/next` 或界面提交结果推进；没有外部 Agent 时不会自动完成精读。
+- **PDF 仅解析文本层（无 OCR）**：扫描件、纯图片 PDF 没有可提取文本，无法精读；请先转成带文本层的 PDF，或提供 TeX / 文本来源。
+- **OpenAlex 匿名仅首页**：未填 API Key 时每个查询只能取第 1 页（游标翻页从第 2 页起返回 401「API key required for cursor paging」）；全量历史回填需在设置中填写免费 `tracker.openalexKey`，否则只覆盖首页并在覆盖审计页如实标注。
+- **硬件 GPU 渲染未实测**：关系图谱使用 Canvas 2D + DOM 节点，无头 / 虚拟显示环境走软件渲染与降级路径（帧耗时降级阈值）；硬件 GPU 下的性能数据尚未验证。
+- **运行时依赖 Node 的 `node:sqlite` 实验 API**：要求 Node ≥ 22.5；启动脚本用 `--disable-warning=ExperimentalWarning` 仅静默该实验告警，其余告警保留。升级 Node 大版本前先复跑 `npm test`、`npm run lint` 与公开仓探针。
+
+### 评估后明确不做的处置（2026-12-22）
+
+- **不拆分 `server/api.mjs`**（当前 448 行、全部 REST 路由）：由路由契约测试（`test/routes.test.mjs`，82 条路由）与公开仓 HTTP 路由冒烟探针守护，拆分只会增加模块边界成本、无行为收益。
+- **不做定时自动备份**：避免后台隐式产生大文件与凭据副本；备份保持用户显式触发，恢复流程文档化。
+- **不做多用户 / 远程部署与登录鉴权**：与本地单机工具定位不符；当前安全边界依赖仅回环监听 + Host/Origin/CSP 校验。
+- **不做 OCR / 扫描 PDF 视觉解析**：引入原生依赖且体积与维护成本高；短期由用户提供带文本层 PDF 或 TeX 源码替代，保留为后续拓展项。
 
 ## 架构
 

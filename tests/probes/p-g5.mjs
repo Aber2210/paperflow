@@ -1,4 +1,4 @@
-// G5 复验（整改新增探针）：静态核对页面/README/package.json 字段与文案 + 新库默认 autoDeepRead=false + --no-warnings 启动无告警
+// G5 复验（整改新增探针）：静态核对页面/README/package.json 字段与文案 + 新库默认 autoDeepRead=false + 精确告警开关启动无告警
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
@@ -20,7 +20,7 @@ out.static = {
   library_badges: lib.includes('p.has_pdf') && lib.includes('p.has_tex') && !lib.includes('p.pdf_path'),
   readme_21_tables: readme.includes('21 张业务表') && !readme.includes('19 表'),
   readme_autodeepread_off: readme.includes('默认关；设为'),
-  pkg_engines_start: pkg.engines?.node === '>=22.5' && String(pkg.scripts?.start || '').includes('--no-warnings'),
+  pkg_engines_start: pkg.engines?.node === '>=22.5' && String(pkg.scripts?.start || '').includes('--disable-warning=ExperimentalWarning') && !String(pkg.scripts?.start || '').includes('--no-warnings'),
   backup_copy_updated: [exportsJsx, settings].every(s => s.includes('paperflow.sqlite') && s.includes('restore.mjs') && s.includes('凭据已脱敏')),
 };
 
@@ -35,11 +35,11 @@ const { startServer, waitUp, stop, req } = await import('./lib.mjs');
   } catch (e) { out.defaults_error = e.stack || String(e); }
   await stop(s);
 }
-// npm start 对应命令：node --no-warnings server/index.mjs 的 stderr 是否还有 ExperimentalWarning
+// npm start 对应命令：node --disable-warning=ExperimentalWarning server/index.mjs 的 stderr 是否还有 ExperimentalWarning（其余告警仍保留）
 {
   const data = path.join(WORK, 'data-g5start'), tmp = path.join(WORK, 'tmp-g5start');
   fs.mkdirSync(data, { recursive: true }); fs.mkdirSync(tmp, { recursive: true });
-  const child = spawn(process.execPath, ['--no-warnings', 'server/index.mjs'], { cwd: REPO, env: { ...process.env, PAPERFLOW_DATA: data, PAPERFLOW_TMP: tmp, PORT: '39123' }, stdio: ['ignore', 'pipe', 'pipe'] });
+  const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', 'server/index.mjs'], { cwd: REPO, env: { ...process.env, PAPERFLOW_DATA: data, PAPERFLOW_TMP: tmp, PORT: '39123' }, stdio: ['ignore', 'pipe', 'pipe'] });
   const err = []; child.stderr.on('data', d => err.push(d.toString()));
   let up = false;
   for (let i = 0; i < 60; i++) { try { const r = await fetch('http://127.0.0.1:39123/api/health'); if (r.ok) { up = true; break; } } catch {} await new Promise(r => setTimeout(r, 200)); }

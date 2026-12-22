@@ -11,6 +11,9 @@ import { resumeInterrupted } from './pipeline/engine.mjs';
 import { startScheduler } from './tracker/index.mjs';
 
 seed();
+// 慢请求观测（R3-5）：耗时 ≥ PAPERFLOW_SLOW_MS（默认 1000ms）的 API 请求向 stderr 打一行，便于定位阻塞事件循环的聚合/IO 请求
+const SLOW_ENV = process.env.PAPERFLOW_SLOW_MS;
+const SLOW_MS = SLOW_ENV !== undefined && Number.isFinite(+SLOW_ENV) && +SLOW_ENV >= 0 ? +SLOW_ENV : 1000;
 const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.json': 'application/json', '.svg': 'image/svg+xml', '.png': 'image/png', '.jpg': 'image/jpeg', '.ico': 'image/x-icon', '.woff2': 'font/woff2', '.map': 'application/json' };
 const dist = path.join(ROOT, 'web', 'dist');
 
@@ -35,6 +38,15 @@ async function handler(req, res) {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'no-referrer');
   if (pathname.startsWith('/api/')) {
+    // SSE 长连接（GET /api/runs/:id/events、GET /api/tracker/events）在连接存活期间才 finish，不计入慢请求
+    const isSse = req.method === 'GET' && (pathname === '/api/tracker/events' || /^\/api\/runs\/[^/]+\/events$/.test(pathname));
+    if (!isSse) {
+      const t0 = process.hrtime.bigint();
+      res.on('finish', () => {
+        const ms = Number(process.hrtime.bigint() - t0) / 1e6;
+        if (ms >= SLOW_MS) console.error(`[slow] ${req.method} ${pathname} ${res.statusCode} ${Math.round(ms)}ms`);
+      });
+    }
     if (CROSS_SITE(req.headers['sec-fetch-site'])) return json(res, 403, { error: '禁止跨站请求' });
     const origin = req.headers.origin;
     if (origin && !/^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/.test(origin)) return json(res, 403, { error: '禁止跨站来源' });
