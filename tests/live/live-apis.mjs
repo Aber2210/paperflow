@@ -77,7 +77,13 @@ try {
   {
     const src = await mod('server/tracker/sources.mjs');
     try {
-      const entries = await src.arxivQuery('ti:"Attention Is All You Need"', 3);
+      // arXiv 公共 API 偶发 429/5xx（本次 CI ubuntu 实测遇到 429）：瞬时错误重试最多 3 次，其余错误直接如实报告
+      let entries = null; let lastErr = null;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try { entries = await src.arxivQuery('ti:"Attention Is All You Need"', 3); lastErr = null; break; }
+        catch (e) { lastErr = e; if (!/HTTP (429|50[0-9]|503)/.test(String(e.message || e)) || attempt === 2) throw e; await new Promise(r => setTimeout(r, 3000 * (attempt + 1))); }
+      }
+      if (lastErr) throw lastErr;
       const first = (entries || [])[0] || {};
       const info = { count: entries?.length || 0, first_id: first.arxiv_id || null, first_title: (first.title || '').slice(0, 90), first_published: first.published || null };
       setCheck('arxiv_query', Array.isArray(entries) && entries.length >= 1 && entries.some(e => /attention is all you need/i.test(String(e.title || ''))) && !!first.arxiv_id, info);
