@@ -12,7 +12,13 @@ import { ROOT, TMP_DIR, q, q1, getSetting, setSetting } from './db.mjs';
 export const MATH_URL = '/math-universe/main.html';
 export const mathDir = () => {
   const v = String(getSetting('mathuniverse.dir', '') || '').trim();
-  if (!v) return path.join(ROOT, 'math-universe');
+  if (!v) {
+    // 隔离数据目录（测试 / 探针通过 PAPERFLOW_DATA 指向临时目录）时，默认输出也落在该数据目录下，
+    // 避免后台同步越过隔离边界改写仓库里被 git 跟踪的 math-universe/（同时保证探针互不污染）。
+    const envData = process.env.PAPERFLOW_DATA ? path.resolve(process.env.PAPERFLOW_DATA) : '';
+    if (envData && envData !== path.join(ROOT, 'data')) return path.join(envData, 'math-universe');
+    return path.join(ROOT, 'math-universe');
+  }
   return path.isAbsolute(v) ? v : path.resolve(ROOT, v);
 };
 

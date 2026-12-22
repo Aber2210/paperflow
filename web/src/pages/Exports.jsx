@@ -7,6 +7,10 @@ import { Card, Btn, Input, Select, Empty, Markdown } from '../ui.jsx';
 const SINGLE = [['md', 'Markdown', '11 板块 + 核心卡片 + QA，可脱离系统阅读'], ['json', 'JSON', '完整结构：板块 data、图表、引用边、账本'], ['html', 'HTML', '自带样式的独立网页，可直接分享'], ['docx', 'Word', '标题/列表/表格映射为 Word 样式，适合二次编辑'], ['pptx', 'PowerPoint', '板块 → 页，--- 分页，要点列表 → 项目符号'], ['ris', 'RIS', 'EndNote / Zotero / NoteExpress 通用引文格式']];
 const BULK = [['bibtex', 'BibTeX', '.bib'], ['ris', 'RIS 引文', '.ris'], ['zotero', 'Zotero (CSL-JSON)', '.json'], ['csv', 'CSV 表格', '.csv'], ['json', 'JSON', '.json']];
 
+const ExportRow = React.memo(function ExportRow({ p, onPreview }) {
+  return <div className="paper-row"><div><div className="paper-t" onClick={() => nav('/library/' + p.id)}>{p.title}</div><div className="paper-m">{p.status === 'read' ? SINGLE.map(([k, l]) => <Btn key={k} sm ghost onClick={() => dl(`/api/papers/${p.id}/export?format=${k}`)}>{l}</Btn>) : <span className="muted">尚未精读</span>}</div></div><div className="row">{p.status === 'read' && <Btn sm onClick={() => fetch(`/api/papers/${p.id}/export?inline=md`).then(r => r.text()).then(onPreview)}>预览</Btn>}</div></div>;
+});
+
 export default function Exports() {
   const [f, setF] = useState({ source: '', status: 'read', field: '', q: '' });
   const qDeb = useDebounced(f.q, 300);
@@ -20,7 +24,7 @@ export default function Exports() {
       <div className="page-h" style={{ marginBottom: 0 }}><div><h1>导出中心</h1><p>单篇精读成果多格式导出；批量引文/表格；全库备份</p></div><div className="actions"><Btn primary onClick={() => dl('/api/backup')}>⬇ 全库备份 (zip)</Btn></div></div>
       <div className="row"><Input placeholder="搜索…" value={f.q} onChange={e => setF({ ...f, q: e.target.value })} style={{ maxWidth: 240 }} /><Select value={f.source} onChange={e => setF({ ...f, source: e.target.value })}><option value="">全部来源</option><option value="manual">手动</option><option value="tracker">追踪</option></Select><Select value={f.status} onChange={e => setF({ ...f, status: e.target.value })}><option value="">全部状态</option><option value="read">已精读</option><option value="new">未精读</option></Select><span className="muted small">{items.length} 篇</span></div>
       <Card pad={false}>
-        {items.length === 0 ? <Empty icon="📦">没有符合条件的论文</Empty> : items.map(p => <div key={p.id} className="paper-row"><div><div className="paper-t" onClick={() => nav('/library/' + p.id)}>{p.title}</div><div className="paper-m">{p.status === 'read' ? SINGLE.map(([k, l]) => <Btn key={k} sm ghost onClick={() => dl(`/api/papers/${p.id}/export?format=${k}`)}>{l}</Btn>) : <span className="muted">尚未精读</span>}</div></div><div className="row">{p.status === 'read' && <Btn sm onClick={() => fetch(`/api/papers/${p.id}/export?inline=md`).then(r => r.text()).then(setPreview)}>预览</Btn>}</div></div>)}
+        {items.length === 0 ? <Empty icon="📦">没有符合条件的论文</Empty> : items.map(p => <ExportRow key={p.id} p={p} onPreview={setPreview} />)}
       </Card>
     </div>
     <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>

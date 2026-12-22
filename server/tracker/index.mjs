@@ -2,7 +2,7 @@
 import { q, q1, run, J, S, now, getSetting, setSetting, tx } from '../db.mjs';
 import { emit } from '../http.mjs';
 import { scanOpenAlex, scanArxivRoster, scanArxivProgress, scanGithub, labs, labOf, heuristicLevel, AI_AUTHOR, triageCandidate } from './sources.mjs';
-import { scanHubs } from './hub.mjs';
+import { scanHubs, invalidateHubOverview } from './hub.mjs';
 import { scanArxivAiMention, applyVerify, verifyStale } from './events.mjs';
 import { pumpDigest, saveBrief, digestCounts } from './digest.mjs';
 import { startRun, fallbackStaleWaiting, recoverOrphanWaiting, cleanupPendingAgentTasks } from '../pipeline/engine.mjs';
@@ -364,7 +364,7 @@ async function tick() {
 // 概览被三个轮询器同时打：/api/bootstrap（外壳 8s）、/api/tracker/overview（追踪页 6s）、/api/stats（仪表盘 6s）。
 // 每次要跑 20 条 COUNT/GROUP BY（warm ~60ms，冷页 ~220ms）并序列化出 90KB → 3s 内复用同一份，写操作显式失效。
 let _ovCache = null;
-export function invalidateOverview() { _ovCache = null; }
+export function invalidateOverview() { _ovCache = null; invalidateHubOverview(); }
 export function trackerOverview() {
   if (_ovCache && Date.now() - _ovCache.at < 15000) return _ovCache.val;
   const c = (sql, ...p) => q1(sql, ...p)?.c || 0;

@@ -292,9 +292,11 @@ export async function scanHubs({ ids } = {}) {
       catch (e) { out.hubs[hub.id] = { error: e.message, ms: Date.now() - t }; srcUpdate(hub, 'error', null, e.message); if (e instanceof RateLimited) break; }
       emit('tracker', 'hub', { id: hub.id, ...out.hubs[hub.id] });
     }
-  } finally { scanning = false; setSettingSafe(out); emit('tracker', 'hub', { scanning: false, ...out }); emit('tracker', 'state', { scanning: false }); }
+  } finally { scanning = false; setSettingSafe(out); invalidateHubOverview(); emit('tracker', 'hub', { scanning: false, ...out }); emit('tracker', 'state', { scanning: false }); }
   return out;
 }
+let _hubCache = null;
+export function invalidateHubOverview() { _hubCache = null; }
 function setSettingSafe(out) { try { run('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value', 'tracker.hubScan', S(out)); } catch {} }
 function srcUpdate(hub, status, stats, log) {
   const id = 'hub:' + hub.id; const row = q1('SELECT id FROM tracker_sources WHERE id=?', id);
@@ -304,9 +306,10 @@ function srcUpdate(hub, status, stats, log) {
 
 // ---------- 查询 ----------
 export function hubOverview() {
+  if (_hubCache && Date.now() - _hubCache.at < 15000) return _hubCache.val;
   const c = (sql, ...p) => q1(sql, ...p)?.c || 0;
   const srcs = Object.fromEntries(q("SELECT * FROM tracker_sources WHERE kind='hub'").map(r => [r.id, { status: r.status, last_run: r.last_run, stats: J(r.stats, {}), log: r.log }]));
-  return {
+  const val = {
     hubs: HUBS.map(h => {
       const id = 'hub:' + h.id; const s = srcs[id] || {};
       return { id: h.id, name: h.name, repo: h.repo, url: `https://github.com/${h.repo}`, mode: h.mode, model: h.model, notice: h.notice, ...s,
@@ -324,6 +327,8 @@ export function hubOverview() {
     },
     lastScan: getSetting('tracker.hubScan', null), scanning, rate: { ...rate, hasToken: !!token() }, origins: ORIGIN,
   };
+  _hubCache = { at: Date.now(), val };
+  return val;
 }
 export function listHubItems(query = {}) {
   const where = ["t.kind='hub'"]; const p = [];

@@ -25,11 +25,17 @@ const md = new Marked({
     },
   },
 });
+const mdCache = new Map();
 export function mdToHtml(src) {
+  const key = String(src || '');
+  if (mdCache.has(key)) return mdCache.get(key);
   let html;
-  try { html = md.parse(String(src || '')); } catch { html = `<pre>${h(src || '')}</pre>`; }
+  try { html = md.parse(key); } catch { html = `<pre>${h(key)}</pre>`; }
   // 页码证据（p.12 / p. 3–4 / （p.7））→ 可点击，交由上层事件委托跳转 PDF
-  return html.replace(/(?:（|\()p\.?\s*(\d{1,3})(?:\s*[-–,，]\s*(\d{1,3}))?(?:\)|）)/g, (m, a, b) => `<a class="pg" data-page="${a}" data-end="${b || ''}">${m}</a>`);
+  html = html.replace(/(?:（|\()p\.?\s*(\d{1,3})(?:\s*[-–,，]\s*(\d{1,3}))?(?:\)|）)/g, (m, a, b) => `<a class="pg" data-page="${a}" data-end="${b || ''}">${m}</a>`);
+  if (mdCache.size >= 120) mdCache.delete(mdCache.keys().next().value);
+  mdCache.set(key, html);
+  return html;
 }
 export const Markdown = React.memo(function Markdown({ src, className, onPage }) {
   const html = useMemo(() => mdToHtml(src), [src]);

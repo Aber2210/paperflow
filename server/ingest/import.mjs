@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fetchBuffer, UA, HttpError } from '../http.mjs';
 import { q, q1, run, now, uid, S, J, DATA_DIR, tx, PAPER_COLS, rowToPaper, getSetting } from '../db.mjs';
-import { unpackSource, texToDocument } from './tex.mjs';
+import { parseUploadTexInWorker } from './parse-pool.mjs';
 
 const dec = (s) => String(s || '').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&#x27;/g, "'");
 const normTitle = (t) => String(t || '').toLowerCase().replace(/[^a-z0-9\u4e00-\u9fff]+/g, ' ').trim();
@@ -300,10 +300,10 @@ export async function importUpload({ filename, data }, opts = {}) {
     return { paper, existing: false };
   }
   try {
-    const un = unpackSource(data, filename); const doc = texToDocument(un.files, filename);
-    const mainRaw = Buffer.from(un.files[doc.meta.mainFile] || new Uint8Array()).subarray(0, 3000).toString('latin1');
+    // TeX 解包/解析移入 worker_threads（R8-P3），主线程只等待结果；失败时 worker 内部回退主线程实现
+    const { doc, mainRaw, fileCount } = await parseUploadTexInWorker(data, filename);
     const ax = /arXiv:\s*(\d{4}\.\d{4,5})(v\d+)?/i.exec(mainRaw); // arXiv 源码包首行注释：arXiv:1512.03385v1 [cs.CV]
-    const meta = { tex_main: doc.meta.mainFile, tex_files: Object.keys(un.files).length };
+    const meta = { tex_main: doc.meta.mainFile, tex_files: fileCount };
     const existing = ax ? findExisting({ arxiv_id: ax[1] }) : findExisting({ title: opts.title || doc.meta.title });
     // 库里已有同一篇（例如先传了 PDF）：把源码挂上去，而不是重复建档
     if (existing && !opts.force) return await attachSource(withCollections(existing, opts.collections), data, meta, ax?.[1]);

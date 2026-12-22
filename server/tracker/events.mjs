@@ -136,7 +136,15 @@ export function listEvents(query = {}) {
 }
 
 // ---------- 自动定位：arXiv「AI 署名」检索 ----------
-export async function scanArxivAiMention({ since, until, cap = 40 } = {}) {
+// 单飞：并发的扫描请求（定时扫描 / 手动「立即检索」）共享同一次 arXiv 查询，避免重复打 arXiv 与重复写候选。
+let _arxivScanInFlight = null;
+export function scanArxivAiMention(opts = {}) {
+  if (_arxivScanInFlight) return _arxivScanInFlight;
+  const p = _scanArxivAiMention(opts).finally(() => { if (_arxivScanInFlight === p) _arxivScanInFlight = null; });
+  _arxivScanInFlight = p;
+  return p;
+}
+async function _scanArxivAiMention({ since, until, cap = 40 } = {}) {
   const day = (d) => String(d).replace(/-/g, '');
   if (!until) { const d = new Date(); until = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; }
   if (!since) { const d = new Date(Date.now() - 30 * 864e5); since = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; }
