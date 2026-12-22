@@ -53,6 +53,7 @@ function Shell() {
   })();
   const waiting = b.router?.pendingAgent || 0; const active = b.activeCount ?? b.activeRuns?.length ?? 0;
   const model = b.router?.mode === 'model';
+  const manualModel = b.router?.manualRoute === 'model';
   const pres = b.router?.presence; const presT = pres?.active && pres.until ? new Date(pres.until).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }) : null;
   return <AppCtx.Provider value={ctx}>
     <div className="app">
@@ -67,7 +68,7 @@ function Shell() {
         </nav>
         <div className="side-f">
           <Chip status={!boot.data ? 'idle' : model ? 'running' : 'waiting_agent'} label={!boot.data ? '读取状态…' : model ? 'Provider 模式' : 'Agent 模式'} />
-          <div className="side-sub">{!boot.data ? '正在获取路由状态…' : model ? `高档 ${b.router.high} · 低档 ${b.router.low} 个模型可用 · 空闲走 provider，Agent 会话运行时自动切换` : (presT ? `Agent 运行中 · 租约至 ${presT}（到期自动回落 provider）` : '未配置模型 · 任务交由 Agent')}</div>
+          <div className="side-sub">{!boot.data ? '正在获取路由状态…' : model ? `高档 ${b.router.high} · 低档 ${b.router.low} 个模型可用 · 后台自动任务也走 provider` : (manualModel ? `默认 Agent 处理${presT ? `（会话租约至 ${presT}）` : ''} · 手动导入论文与手动激活走 provider（高 ${b.router.high} / 低 ${b.router.low} 个模型）` : (presT ? `Agent 运行中 · 租约至 ${presT}` : '未配置模型 · 任务交由 Agent'))}</div>
         </div>
       </aside>
       <main className="main">{page}</main>

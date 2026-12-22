@@ -1,5 +1,5 @@
-// R6 探针：采集阶段速读端到端（隔离服务 + llm.fake + 模型路由）
-// 验证：POST /api/tracker/digest 模型模式真实落 briefs、单飞/幂等、遗留 pending digest 任务取消、overview 计数与今日待速读。
+// R6/R7 探针：默认 Agent 路由 + 采集阶段速读端到端（隔离服务 + llm.fake + 显式模型模式）
+// 验证：默认路由为 Agent（手动导入/手动激活走 provider）、POST /api/tracker/digest 模型模式真实落 briefs、单飞/幂等、遗留 pending digest 任务取消、overview 计数与今日待速读。
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -24,9 +24,33 @@ try {
   addPaper.run('p_r6_b', 'manual', 'paper', 'R6 probe event material B', 'new', '["inbox","event-materials"]', 'Abstract B: event material probe.', null, '[]', '["event"]', '{}', nowIso, nowIso);
   addPaper.run('p_r6_c', 'tracker', 'paper', 'R6 probe tracker paper C', 'new', '["inbox"]', 'Abstract C: pending handover probe.', 'confirmed', '[]', '["tracker"]', '{}', nowIso, nowIso);
   addPaper.run('p_r6_nr', 'tracker', 'paper', 'R6 probe needs_review paper', 'new', '["inbox"]', 'Abstract NR: should not digest.', 'needs_review', '[]', '["tracker"]', '{}', nowIso, nowIso);
+  addPaper.run('p_r6_man', 'manual', 'paper', 'R6 probe manual import paper', 'new', '["inbox"]', 'Abstract manual import: should route to provider direct lane.', null, '[]', '["manual"]', '{}', nowIso, nowIso);
+  addPaper.run('p_r6_act', 'tracker', 'paper', 'R6 probe manually activated tracker paper', 'new', '["inbox"]', 'Abstract manual activation: should route to provider direct lane.', 'needs_review', '[]', '["tracker"]', '{}', nowIso, nowIso);
   db.prepare("INSERT INTO agent_tasks(id,paper_id,node_key,title,instruction,status,est_tokens,created_at) VALUES(?,?,?,?,?,?,?,?)").run('at_r6_stale', 'p_r6_c', 'digest', 'stale', 'stale', 'pending', 10, nowIso);
   db.close();
 
+  // R7 默认路由：即便有可用模型，默认仍为 Agent；手动导入论文与手动激活（默认 trigger=manual）走 provider 直连
+  const h0 = await req(s, 'GET', '/api/health');
+  const b0 = await req(s, 'GET', '/api/bootstrap');
+  const manSt = await req(s, 'POST', '/api/papers/p_r6_man/analyze', {});
+  const actSt = await req(s, 'POST', '/api/papers/p_r6_act/analyze', {});
+  const db3 = new DatabaseSync(path.join(s.data, 'paperflow.sqlite'));
+  const runOf = (id) => { const r = db3.prepare('SELECT trigger, config FROM runs WHERE id=?').get(id); if (!r) return null; let c = {}; try { c = JSON.parse(r.config || '{}'); } catch { /* 探针只读 */ } return { trigger: r.trigger, mode: c.mode, lane: c.lane, forced: c.forced ?? null }; };
+  const manRun = runOf(manSt.json?.id), actRun = runOf(actSt.json?.id);
+  db3.close();
+  if (manSt.json?.id) await req(s, 'POST', `/api/runs/${manSt.json.id}/cancel`, {});
+  if (actSt.json?.id) await req(s, 'POST', `/api/runs/${actSt.json.id}/cancel`, {});
+  out.default_route = {
+    health: h0.json?.mode, bootMode: b0.json?.router?.mode, bootManualRoute: b0.json?.router?.manualRoute,
+    manual: { status: manSt.status, lane: manSt.json?.lane, route: manSt.json?.route, run: manRun },
+    activation: { status: actSt.status, lane: actSt.json?.lane, route: actSt.json?.route, run: actRun },
+  };
+  check('default_agent_route', () => h0.status === 200 && h0.json?.mode === 'agent' && b0.json?.router?.mode === 'agent' && b0.json?.router?.manualRoute === 'model');
+  check('manual_import_route_provider', () => manSt.status === 200 && manSt.json?.route === 'model' && manSt.json?.lane === 'direct' && manRun?.mode === 'model' && manRun?.lane === 'direct' && manRun?.trigger === 'manual' && manRun?.forced === null);
+  check('manual_activation_route_provider', () => actSt.status === 200 && actSt.json?.route === 'model' && actSt.json?.lane === 'direct' && actRun?.mode === 'model' && actRun?.lane === 'direct' && actRun?.trigger === 'manual' && actRun?.forced === null);
+
+  // 显式开启模型模式（tracker.agentOnly=false）后才由 provider 直接消化速读
+  await req(s, 'PUT', '/api/settings', { 'tracker.agentOnly': false });
   const r1 = await req(s, 'POST', '/api/tracker/digest', {});
   const db2 = new DatabaseSync(path.join(s.data, 'paperflow.sqlite'));
   const briefs = db2.prepare("SELECT paper_id, via, reviewer, one_line, points FROM briefs WHERE paper_id LIKE 'p_r6_%' ORDER BY paper_id").all();

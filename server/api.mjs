@@ -43,7 +43,7 @@ router.get('/api/bootstrap', H(() => ({
   router: routerState(), collections: q('SELECT * FROM collections ORDER BY sort, created_at'), skills: q('SELECT id,name,slug,version,description,source,enabled,is_default,length(body) size,updated_at FROM skills ORDER BY is_default DESC, id'),
   prompts: q('SELECT * FROM prompts ORDER BY key'), protocols: PROTOCOLS, settings: publicSettings(), labs: labs(), activeRuns: activeRunsLite(24), activeCount: activeRunCount(),
 })));
-const PUBLIC = ['profile.research', 'profile.name', 'agent.budgetTokens', 'agent.maxWaitingRuns', 'pipeline.shortCircuitTokens', 'pipeline.qaCritic', 'pipeline.maxFiguresPerCall', 'tracker.labs', 'tracker.fields', 'tracker.fieldFilter', 'tracker.openalexKey', 'tracker.mailto', 'tracker.schedule', 'tracker.userResearchFields', 'tracker.githubToken', 'tracker.normalConcurrency', 'llm.fake', 'llm.progressRoute', 'llm.pricing', 'llm.dailyBudgetUsd', 'llm.monthlyBudgetUsd', 'mathuniverse.dir', 'mathuniverse.autoSync'];
+const PUBLIC = ['profile.research', 'profile.name', 'agent.budgetTokens', 'agent.maxWaitingRuns', 'pipeline.shortCircuitTokens', 'pipeline.qaCritic', 'pipeline.maxFiguresPerCall', 'tracker.labs', 'tracker.fields', 'tracker.fieldFilter', 'tracker.openalexKey', 'tracker.mailto', 'tracker.schedule', 'tracker.agentOnly', 'tracker.userResearchFields', 'tracker.githubToken', 'tracker.normalConcurrency', 'llm.fake', 'llm.progressRoute', 'llm.pricing', 'llm.dailyBudgetUsd', 'llm.monthlyBudgetUsd', 'mathuniverse.dir', 'mathuniverse.autoSync'];
 // 影响 MathUniverse 展示内容的设置键（保存后触发单源同步；无变化不写盘）
 const MATH_SETTING_KEYS = new Set(['profile.research', 'profile.name', 'tracker.labs', 'tracker.fields', 'tracker.userResearchFields', 'mathuniverse.dir', 'mathuniverse.autoSync']);
 // 密钥类设置：只回显「是否已配置」（******），保存时传回占位符不会覆盖真实值。
@@ -334,7 +334,7 @@ router.post('/api/agent/tasks/:id/cancel', H((req, res, params) => { run("UPDATE
 // 交还 provider：只把任务标 handed_over，不续 Agent 会话租约（续约会让 mode 继续停留在 agent，与「交还模型」相反）
 router.post('/api/agent/handover', H(async (req) => { const b = await parseRequest(req); const ids = b.ids || q("SELECT id FROM agent_tasks WHERE status='pending'").map(t => t.id); for (const id of ids) run("UPDATE agent_tasks SET status='handed_over' WHERE id=? AND status='pending'", id); return { ok: true, count: ids.length, mode: routerState().mode }; }));
 // 清理过期待认领任务（R5-3）：默认按 agent.taskTtlHours（默认 24h）取消/交还旧 pending，并回收无执行器的孤儿等待运行；body {olderThanHours, all:true}
-router.post('/api/agent/cleanup', H(async (req) => cleanupPendingAgentTasks((await parseRequest(req)) || {})));
+router.post('/api/agent/cleanup', H(async (req) => { const b = (await parseRequest(req)) || {}; return cleanupPendingAgentTasks({ ...b, handoverBound: b.handover === true }); }));
 router.get('/api/agent/export', H((req, res, params, query) => { const items = q("SELECT * FROM agent_tasks WHERE status='pending' ORDER BY created_at").map(t => ({ id: t.id, node: t.node_key, title: t.title, instruction: t.instruction })); res.writeHead(200, { 'Content-Type': 'application/x-ndjson; charset=utf-8', 'Content-Disposition': `attachment; filename="paperflow-agent-tasks.ndjson"` }); res.end(items.map(i => JSON.stringify(i)).join('\n')); return { __raw: true }; }));
 
 // ---------- 追踪器 ----------

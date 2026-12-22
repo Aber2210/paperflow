@@ -22,7 +22,8 @@ export default function Library() {
   const set = (patch) => { setPage(1); setSel([]); setState(s => ({ ...s, ...patch })); const u = new URLSearchParams(Object.entries({ ...state, ...patch }).filter(([, v]) => v && v !== 'import')); history.replaceState(null, '', '#/library' + (u.toString() ? '?' + u : '')); };
   const items = list.data?.items || []; const f = list.data?.facets;
   const run = async (fn, ok) => { try { await fn(); list.refresh(); refreshBoot(); toast(ok); } catch (e) { toast(e.message, 'err'); } };
-  // force: 'model' = 手动解读（强制走外部 provider）；'agent' = 强制交给 Agent；不传按论文归属自动决定
+  // 默认 Agent 处理后台任务；手动导入论文与手动激活（点精读/手动解读）由 provider 执行（有模型时）
+  // force: 'model' = 手动解读（强制走外部 provider）；'agent' = 强制交给 Agent；不传按新默认路由决定
   const analyze = (p, reread, force) => run(async () => { const r = await post(`/api/papers/${p.id}/analyze`, { reread, force }); toast(r.done ? '已有完成的精读' : `已加入工作流（${r.nodes} 节点）`); if (!r.done) setTimeout(() => nav('/run/' + r.id), 400); }, '');
   const remove = (ids) => { if (!confirm(`确认删除 ${ids.length} 篇论文及其精读结果？（文件与运行记录一并移除）`)) return; run(async () => { for (const id of ids) await del('/api/papers/' + id); setSel([]); }, `已删除 ${ids.length} 篇`); };
   const bulkAnalyze = () => run(async () => { const rs = await Promise.all(sel.map(id => post(`/api/papers/${id}/analyze`, { reread: true }).catch(e => ({ error: e.message })))); toast(`${rs.filter(r => !r.error).length} 篇已加入工作流队列`); }, '');
@@ -60,7 +61,7 @@ export default function Library() {
           <Input placeholder="搜索标题 / 摘要 / 精读内容…" defaultValue={state.q} style={{ maxWidth: 380 }} onKeyDown={e => e.key === 'Enter' && set({ q: e.target.value })} />
           <Select value={state.sort || 'created'} onChange={e => set({ sort: e.target.value })}><option value="created">最新导入</option><option value="published">发表日期</option><option value="year">年份</option><option value="title">标题</option><option value="importance">重要性</option><option value="rating">我的评分</option><option value="updated">最近更新</option></Select>
           <div className="grow" />
-          <div className="row small muted"><span>精读方式：{boot.router?.mode === 'model' ? '模型' : 'Agent 接管'}</span></div>
+          <div className="row small muted"><span>精读方式：{boot.router?.manualRoute === 'model' ? '后台任务交 Agent · 手动精读走 provider' : 'Agent 接管'}</span></div>
           <div className="btn-group"><Btn sm ghost className={view === 'list' ? 'primary' : ''} onClick={() => setView('list')}>卡片</Btn><Btn sm ghost className={view === 'table' ? 'primary' : ''} onClick={() => setView('table')}>表格</Btn></div>
         </div>
         {sel.length > 0 && <div className="row" style={{ background: 'var(--accent2)', padding: '8px 12px', borderRadius: 10 }}>
@@ -119,7 +120,7 @@ function PaperRow({ p, sel, onSel, onAnalyze, onManual, onDelete, onPreview, col
     <div className="row nowrap" onClick={e => e.stopPropagation()}>
       <Btn sm onClick={() => nav('/library/' + p.id)}>打开</Btn>
       <Btn sm primary onClick={onAnalyze} disabled={['queued', 'reading'].includes(p.status)}>{p.status === 'read' ? '重新精读' : '精读'}</Btn>
-      {/* 两类论文都可以手动解读：强制走外部 provider 直连，不进 Agent 等待队列 */}
+      {/* 手动解读：强制走外部 provider 直连，不进 Agent 等待队列 */}
       <Btn sm onClick={onManual} title="手动解读：强制由外部 provider 直接解读">手动解读</Btn>
       {p.status === 'read' && <Btn sm onClick={() => dl(`/api/papers/${p.id}/export?format=md`)}>导出</Btn>}
       <Btn sm ghost onClick={onDelete}>删除</Btn>

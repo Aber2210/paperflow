@@ -12,6 +12,7 @@ export default function Dashboard() {
   const stats = usePoll('/api/stats', 12000); const runs = usePoll('/api/runs?limit=8', 8000); const models = usePoll('/api/models', 15000); const usage = usePoll('/api/usage', 15000);
   const s = stats.data; if (!s) return stats.error ? <div className="empty">统计加载失败：{stats.error}</div> : <div className="empty">正在加载统计…</div>;
   const P = s.papers; const T = s.tracker; const router = s.router;
+  const modelsExist = (router.models?.length || 0) > 0;
   const active = (runs.data?.items || []).filter(r => ['queued', 'running', 'waiting_agent'].includes(r.status));
   const kindColor = { manual: 'var(--accent)', tracker: 'var(--violet)' };
   return <>
@@ -29,7 +30,7 @@ export default function Dashboard() {
       <Stat label="精读进行中" value={fmt.n(P.reading)} sub={`活动运行 ${runs.data?.active ?? 0}`} tone="info" onClick={() => nav('/library?status=reading')} />
       <Stat label="Agent 待处理任务" value={fmt.n(s.agent.pending)} sub={`已完成 ${s.agent.done} · 等待中运行 ${s.agent.waitingRuns}`} tone={s.agent.pending ? 'warn' : undefined} onClick={() => nav('/settings?tab=agent')} />
       <Stat label="工作流运行" value={fmt.n(s.runs.total)} sub={s.runs.byStatus.map(x => `${x.k} ${x.n}`).join(' · ') || '—'} tone={s.runs.byStatus.some(x => x.k === 'failed') ? 'err' : undefined} onClick={() => nav('/library')} />
-      <Stat label={router.mode === 'model' ? 'LLM 调用 / tokens' : 'Agent 接管模式'} value={router.mode === 'model' ? fmt.k(s.llm.calls) : 'Agent'} sub={router.mode === 'model' ? `入 ${fmt.k(s.llm.tokensIn)} · 出 ${fmt.k(s.llm.tokensOut)}${s.llm.cost > 0 ? ` · 费用 $${(+s.llm.cost).toFixed(4)}` : ''}` : `高档 ${router.high} · 低档 ${router.low} 个模型`} tone={router.mode === 'model' ? 'accent' : 'warn'} onClick={() => nav('/settings?tab=models')} />
+      <Stat label={router.mode === 'model' ? 'LLM 调用 / tokens' : '默认路由 · Agent'} value={router.mode === 'model' ? fmt.k(s.llm.calls) : 'Agent'} sub={router.mode === 'model' ? `入 ${fmt.k(s.llm.tokensIn)} · 出 ${fmt.k(s.llm.tokensOut)}${s.llm.cost > 0 ? ` · 费用 $${(+s.llm.cost).toFixed(4)}` : ''}` : (router.manualRoute === 'model' ? `手动导入/手动激活走 provider · 高 ${router.high} / 低 ${router.low} 个模型` : `未配置模型 · 高 ${router.high} / 低 ${router.low}`)} tone={router.mode === 'model' ? 'accent' : 'warn'} onClick={() => nav('/settings?tab=models')} />
     </div>
 
     <div className="grid g23 mt">
@@ -43,10 +44,10 @@ export default function Dashboard() {
         </div>}
       </Card>
       <Card title="模型路由" extra={<Btn sm ghost onClick={() => nav('/settings?tab=models')}>配置</Btn>}>
-        {router.mode === 'model' ? <div className="grid" style={{ gap: 10 }}>
+        {modelsExist ? <div className="grid" style={{ gap: 10 }}>
           <KVChain title="高档链（板块生成）" list={models.data?.chainHigh} />
           <KVChain title="低档链（映射/评审/关系）" list={models.data?.chainLow} />
-          <div className="muted small">已启用 {router.enabledProviders}/{router.providers} 个 Provider · {router.models.length} 个模型（高 {router.high} / 中 {router.medium} / 低 {router.low}）。按模型窗口自动编译上下文，失败沿链降级。</div>
+          <div className="muted small">已启用 {router.enabledProviders}/{router.providers} 个 Provider · {router.models.length} 个模型（高 {router.high} / 中 {router.medium} / 低 {router.low}）。{router.mode === 'model' ? '当前所有任务走 provider（tracker.agentOnly=false）。' : '默认 Agent 处理后台自动任务；手动导入的论文与手动激活的运行/流水线队列走 provider。'}按模型窗口自动编译上下文，失败沿链降级。</div>
           {usage.data?.byModel?.length > 0 && <BarRows data={usage.data.byModel.map(x => ({ k: x.model, n: x.calls }))} title="调用次数" />}
           {usage.data?.budget && (usage.data.calls?.cost > 0 || usage.data.budget.dailyLimitUsd > 0 || usage.data.budget.monthlyLimitUsd > 0) && <div className="small">
             累计费用 <b>${(+(usage.data.calls?.cost || 0)).toFixed(4)}</b> · 今日 ${(usage.data.budget.dailyCostUsd || 0).toFixed(4)}{usage.data.budget.dailyLimitUsd > 0 ? ` / 上限 $${usage.data.budget.dailyLimitUsd}` : ''} · 本月 ${(usage.data.budget.monthlyCostUsd || 0).toFixed(4)}{usage.data.budget.monthlyLimitUsd > 0 ? ` / 上限 $${usage.data.budget.monthlyLimitUsd}` : ''}

@@ -125,14 +125,20 @@ async function pumpDigestRun(s) {
   if (dailyBudget > 0 && used >= dailyBudget) return done({ created: 0, mode, pending, used, dailyBudget, ...(clearedPending ? { clearedPending } : {}), reason: '今日速读配额已满' });
   if (dailyBudget > 0) room = Math.min(room, dailyBudget - used);
 
+  // 选材分两步：内层只在覆盖索引 idx_papers_digest 上筛选/排序取 ≤room 个 id（不读 papers 大表），
+  // 外层再按 id 取这几篇详情；此前单条 SELECT 多列 + ORDER BY 计算列会对 1.2 万候选逐行回表排序（实测 7.6s/次，每 60s tick 一次）。
   const rows = q(`SELECT p.id, p.title, p.title_zh, p.authors, p.year, p.venue, p.lab, p.arxiv_id, p.doi, p.url, p.abstract
-    FROM papers p
-    WHERE p.status<>'read'
-      AND ((p.source='tracker' AND p.tracker_status='confirmed') OR p.collections LIKE '%"event-materials"%')
-      AND NOT EXISTS (SELECT 1 FROM briefs b WHERE b.paper_id=p.id)
-      AND NOT EXISTS (SELECT 1 FROM agent_tasks t WHERE t.paper_id=p.id AND t.node_key='digest' AND t.status='pending')
-    ORDER BY (p.created_at>=?) DESC, (p.collections LIKE '%"event-materials"%') DESC, p.created_at DESC
-    LIMIT ?`, dayStart, room);
+    FROM papers p JOIN (
+      SELECT p2.id pid, (p2.created_at>=?) isToday, (p2.collections LIKE '%"event-materials"%') ev, p2.created_at ca
+      FROM papers p2
+      WHERE p2.status<>'read'
+        AND ((p2.source='tracker' AND p2.tracker_status='confirmed') OR p2.collections LIKE '%"event-materials"%')
+        AND NOT EXISTS (SELECT 1 FROM briefs b WHERE b.paper_id=p2.id)
+        AND NOT EXISTS (SELECT 1 FROM agent_tasks t WHERE t.paper_id=p2.id AND t.node_key='digest' AND t.status='pending')
+      ORDER BY isToday DESC, ev DESC, ca DESC
+      LIMIT ?
+    ) x ON p.id=x.pid
+    ORDER BY x.isToday DESC, x.ev DESC, x.ca DESC`, dayStart, room);
   if (!rows.length) return done({ created: 0, mode, pending, scanned: 0, used, dailyBudget, ...(clearedPending ? { clearedPending } : {}) });
 
   if (mode === 'model') {

@@ -2,7 +2,7 @@
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
-import { ROOT, DATA_DIR, q1 } from './db.mjs';
+import { ROOT, DATA_DIR } from './db.mjs';
 import { mathDir } from './mathuniverse.mjs';
 import { seedEvents } from './tracker/events.mjs';
 import { router } from './api.mjs';
@@ -10,6 +10,7 @@ import { json } from './http.mjs';
 import { seed } from './skills.mjs';
 import { resumeInterrupted } from './pipeline/engine.mjs';
 import { startScheduler } from './tracker/index.mjs';
+import { mode as llmMode } from './llm/index.mjs';
 
 seed();
 // 慢请求观测（R3-5）：耗时 ≥ PAPERFLOW_SLOW_MS（默认 1000ms）的 API 请求向 stderr 打一行，便于定位阻塞事件循环的聚合/IO 请求
@@ -101,9 +102,8 @@ const start = (port, tries = 0) => new Promise((resolve) => {
     server.off('error', onError);
     const resumed = resumeInterrupted();
     startScheduler();
-    // 此处原先写成 q(...).c —— q() 返回数组，.c 恒为 undefined，所以启动日志永远打印 agent（误导排查）。
-    // 改为按「有启用模型」判定，与 llm/index.mjs 的 mode() 口径一致。
-    const mode = q1("SELECT COUNT(*) c FROM models m JOIN providers p ON p.id=m.provider_id WHERE m.enabled=1 AND p.enabled=1").c ? 'model' : 'agent';
+    // 启动日志按默认路由口径（默认 Agent；tracker.agentOnly=false 且模型可用时才显示 model）
+    const mode = llmMode();
     try { const r = seedEvents(); if (r.seeded) console.log(`  事件台账：新增 ${r.seeded} 个事件`); } catch (e) { console.error('[events] seed', e.message); }
   console.log(`\n  PaperFlow 已启动  →  http://127.0.0.1:${port}${HOST !== '127.0.0.1' && HOST !== 'localhost' ? `（监听 ${HOST}，请只通过本机端口映射访问）` : ''}\n  数据目录 ${DATA_DIR} · 恢复未完成运行 ${resumed} 个 · LLM 模式 ${mode}\n`);
     resolve(port);

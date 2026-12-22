@@ -144,7 +144,7 @@ export function AgentTaskPanel({ taskId, onSubmitted, toast, compact }) {
   useEffect(() => { get('/api/agent/tasks/' + taskId).then(setT).catch(() => {}); }, [taskId]);
   const { boot, refreshBoot } = useApp();
   const submit = async () => { setBusy(true); try { await post(`/api/agent/tasks/${taskId}/submit`, { result: text, reviewer: 'ui' }); toast('已提交，工作流继续'); setOpen(false); setText(''); onSubmitted?.(); refreshBoot?.(); } catch (e) { toast(e.message, 'err'); } finally { setBusy(false); } };
-  const isModel = boot?.router?.mode === 'model';
+  const isModel = boot?.router?.manualRoute === 'model';
   const done = t && t.status !== 'pending';
   return <div style={{ background: 'var(--warn-bg)', border: '1px solid var(--warn)', borderRadius: 10, padding: 12 }}>
     <div className="row between"><b>🤖 等待 Agent 接管</b><span className="mono small">{taskId}</span></div>

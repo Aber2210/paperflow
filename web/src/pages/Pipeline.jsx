@@ -78,7 +78,7 @@ export default function Pipeline() {
     </div>
 
     <div className="err mt" style={{ background: 'var(--info-bg)', color: 'var(--info)' }}>
-      <b>解读路由</b>：有启用模型时默认由外部 provider 执行；无模型、Agent 会话租约有效或开启「强制 Agent」时交给 Agent。运行中可在每行「切模型 / 切 Agent」或画布手动切换通道。<br />
+      <b>解读路由</b>：默认由 Agent 处理（后台自动任务进入待认领队列）；有可用模型时，<b>手动导入的论文与手动激活的运行/流水线队列</b>（精读 / 批量精读 / 精读未读材料 / 手动解读）由外部 provider 执行，无模型或 Agent 会话租约有效时交给 Agent。运行中可在每行「切模型 / 切 Agent」或画布手动切换通道。<br />
       <b>自动精读范围</b>：默认只捞取「AI 攻克开放难题」与「事件台账材料」；三家实验室的普通论文只收录、不主动精读（仅当「自动精读范围」设为全部时才轮到），需要时在论文页或列表里点「手动解读」。
     </div>
 

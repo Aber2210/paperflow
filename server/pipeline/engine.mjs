@@ -1,8 +1,8 @@
 // 工作流引擎：DAG 顺序执行、断点续跑、SSE 事件、无模型时自动转 Agent（等待期间释放并发槽）
-// 两条互不阻塞的通道：
-//   直连通道（direct）—— 用户手工导入的论文，优先由外部 provider 直接执行，不进 Agent 等待队列；
-//   普通通道         —— 追踪器收录与事件台账材料（AI 进展相关），默认转 Agent 解读。
-// 两条通道的论文都可以在界面上点「手动解读」强制改走 provider 或 Agent。
+// 路由口径（2026-12-22 晚）：默认 Agent 处理；外部 provider 只处理两类主动操作：
+//   ① 手动导入的论文（直连通道 direct：用户手工导入，由 provider 直接执行，不进 Agent 等待队列）；
+//   ② 手动激活的运行/流水线队列（trigger 为 manual / tracker-manual：点「精读 / 开始精读 / 批量精读 / 精读未读材料」等）；
+// 追踪器自动收录、自动深读（tracker-auto）、每日速读/评审/核查等后台任务默认交 Agent；显式 force 或「切模型」可改派。
 import { q, q1, run, now, uid, S, J, getSetting } from '../db.mjs';
 import { emit } from '../http.mjs';
 import { llmCall, routeFor, agentBudget, createAgentTask, waitAgentTask, agentPresenceActive, activeModels, LEASE_MS } from '../llm/index.mjs';
@@ -50,6 +50,17 @@ const runIsDirect = (r) => {
   return isDirectPaper(q1('SELECT source, collections FROM papers WHERE id=?', r.paper_id));
 };
 
+// 路由解析（R7，startRun 与 makeCtx 共用，纯函数便于单测）：
+//   · 显式 force（界面「手动解读 / 交给 Agent / 切通道」）优先；
+//   · 手动导入的论文（kind='manual' / direct）与手动激活的运行（trigger 为 manual / tracker-manual）在有模型时走 provider；
+//   · 后台自动任务（tracker-auto 等）默认 Agent；显式 tracker.agentOnly=false 才允许走 provider。
+export function routeOfRun({ kind, trigger, force, direct = false } = {}) {
+  if (force === 'model' || force === 'agent') return force;
+  const t = trigger || '';
+  const manual = t === 'manual' || t === 'tracker-manual';
+  return routeFor(direct || kind === 'manual' ? 'manual' : (kind || 'tracker'), { manual });
+}
+
 export function startRun(paperId, opts = {}) {
   const paper = getPaper(paperId); if (!paper) throw Object.assign(new Error('论文不存在'), { status: 404 });
   if (paper.status === 'read' && !opts.reread) { const last = q1("SELECT id FROM runs WHERE paper_id=? AND status='done' ORDER BY created_at DESC LIMIT 1", paperId); if (last) return { id: last.id, resumed: true, done: true }; }
@@ -59,10 +70,11 @@ export function startRun(paperId, opts = {}) {
   if (!skill) throw Object.assign(new Error('没有可用技能，请先在设置中导入'), { status: 400 });
   const wf = workflowFor(skill); const id = uid('run_'); const t = now();
   const kind = originOf(paper) === 'manual' ? 'manual' : 'tracker';
-  // force：界面上「手动解读」按钮可强制指定通道；否则按归属决定（手工导入 → provider，其余 → Agent）
-  const route = opts.force === 'model' || opts.force === 'agent' ? opts.force : routeFor(kind);
+  const trigger = opts.trigger || 'manual';
+  // 新默认路由（2026-12-22 晚）：手动导入论文 / 手动激活运行走 provider；后台自动任务默认 Agent
+  const route = routeOfRun({ kind, trigger, force: opts.force });
   const direct = route === 'model'; const lane = direct ? 'direct' : 'normal';
-  run('INSERT INTO runs(id,paper_id,kind,skill_id,status,progress,created_at,config,stats,trigger) VALUES(?,?,?,?,?,?,?,?,?,?)', id, paperId, kind, skill.id, 'queued', 0, t, S({ workflow: wf, mode: route, lane, forced: opts.force || null, skill: { id: skill.id, name: skill.name, version: skill.version } }), '{}', opts.trigger || 'manual');
+  run('INSERT INTO runs(id,paper_id,kind,skill_id,status,progress,created_at,config,stats,trigger) VALUES(?,?,?,?,?,?,?,?,?,?)', id, paperId, kind, skill.id, 'queued', 0, t, S({ workflow: wf, mode: route, lane, forced: opts.force || null, skill: { id: skill.id, name: skill.name, version: skill.version } }), '{}', trigger);
   wf.nodes.forEach((n, i) => run('INSERT INTO nodes(run_id,key,title,phase,idx,status,tier,deps) VALUES(?,?,?,?,?,?,?,?)', id, n.key, n.title, n.phase, i, 'idle', n.tier, S(n.deps)));
   updatePaper(paperId, { status: 'queued' });
   enqueue(id, direct);
@@ -161,13 +173,12 @@ function makeCtx(runId, gen = 0) {
   // 本执行器是否已过期：运行被取消，或被 skip/retry/cancel 换代（此时旧执行器不得再写任何状态）
   ctx.stale = () => isStale(runId, gen);
   const row = q1('SELECT * FROM runs WHERE id=?', runId);
-  const kind = row?.kind; const cfg = J(row?.config, {}) || {};
+  const kind = row?.kind; const cfg = J(row?.config, {}) || {}; const trigger = row?.trigger || '';
   ctx.kind = kind; ctx.direct = runIsDirect(row);
-  // 路由口径（R5-3）：强制 agent（forced==='agent'）永远走 Agent；强制/记录为 model 走 provider；
-  // 其余（含旧版本按默认值写下的 mode='agent' 且 forced 为空）按当前 routeFor 重新判定 —— 否则 R5 改默认模型优先后，
-  // 历史上排队/恢复的运行仍会卡在旧 Agent 路由上。
-  const kindRoute = routeFor(ctx.direct ? 'manual' : (kind || 'tracker'));
-  ctx.route = cfg.forced === 'agent' ? 'agent' : (cfg.mode === 'model' ? 'model' : kindRoute);
+  // 路由口径（2026-12-22 晚）：显式 forced 优先（「手动解读 / 切模型 / 切 Agent」）；其余按当前策略重新判定：
+  // 手动导入（direct）与手动激活（manual / tracker-manual）走 provider，后台自动任务默认 Agent。
+  // 这样旧版本按「默认模型」写下的 cfg.mode='model'（forced 为空）在重启/恢复后会回归新默认策略，不会继续自动烧 provider。
+  ctx.route = routeOfRun({ kind, trigger, force: cfg.forced, direct: ctx.direct });
   if (ctx.route !== cfg.mode) { try { run('UPDATE runs SET config=? WHERE id=?', S({ ...cfg, mode: ctx.route }), runId); } catch {} }
   ctx.acq = ctx.direct ? dAcquire : acquire; ctx.rel = ctx.direct ? dRelease : release;
   ctx.paperId = q1('SELECT paper_id FROM runs WHERE id=?', runId)?.paper_id;
@@ -351,14 +362,15 @@ export function retryRun(runId, { node } = {}) {
   inflight.delete(runId); dinflight.delete(runId); parked.delete(runId); scheduled.delete(runId); enqueue(runId, runIsDirect(r)); return runSummary(q1('SELECT * FROM runs WHERE id=?', runId));
 }
 
-// 无 Agent 会话时的自动兜底：等待 Agent 的运行若其当前节点的 pending 任务无人领取（或领取后超过租约未提交），
-// 自动标记为 handed_over → 引擎（ctx.llm）把该运行切到 provider 继续本节点与后续节点。
-// 规则（用户 12-17 指示）：只有定时任务 / Agent 会话在运行时才走 Agent 模式；否则由 provider 处理。
+// 无 Agent 会话时的兜底：等待 Agent 的运行若其当前节点的 pending 任务无人领取（或领取后超过租约未提交），
+// 可自动标记为 handed_over → 引擎（ctx.llm）把该运行切到 provider 继续本节点与后续节点。
+// 默认关闭（agent.fallbackMinutes 默认 0）：用户 2026-12-22 指示「默认 Agent 处理，provider 只处理手动导入/手动激活」，
+// 后台自动任务不得在 1 分钟后自动改走 provider；需要旧自动兜底时显式设置 agent.fallbackMinutes > 0。
 //   · agentPresenceActive() 为真（Agent 正在 claim/submit，租约 15 分钟）→ 不动，让 Agent 先处理；
 //   · config.forced==='agent'（界面明确强制 Agent 的运行）→ 永不自动交还；
-//   · 设置 agent.fallbackMinutes（默认 1 分钟，0 = 关闭）；无可用模型 → 不交还。
+//   · 无可用模型 → 不交还。
 export function fallbackStaleWaiting() {
-  const mins = getSetting('agent.fallbackMinutes', 1); if (!(mins > 0)) return { skipped: 'disabled' };
+  const mins = getSetting('agent.fallbackMinutes', 0); if (!(mins > 0)) return { skipped: 'disabled' };
   if (agentPresenceActive()) return { skipped: 'agent-active' };
   if (!activeModels().length) return { skipped: 'no-model' };
   const cut = new Date(Date.now() - mins * 60000).toISOString();
@@ -425,19 +437,22 @@ export function recoverOrphanWaiting() {
 }
 
 // 清理超时未认领的 pending 任务（R5-3）：解决「每天更新都积压大量待 Agent 认领任务」。
-//   · 无 run 的独立任务（digest / judge / qa / event 核查）→ cancelled（后续 digest/judge 由模型路由重新产出）；
-//   · 绑定运行的任务 → handed_over，并由 recoverOrphanWaiting 把对应等待运行推走（强制 Agent 的仍保留等待）。
-export function cleanupPendingAgentTasks({ olderThanHours, all = false } = {}) {
+//   · 无 run 的独立任务（digest / judge / qa / event 核查）→ cancelled（后续 digest/judge 可重新产出）；
+//   · 绑定运行的任务默认不自动交还 provider（默认 Agent 路由下 provider 只处理手动导入/手动激活），
+//     仅在显式 handoverBound:true（手动清理 API 的 handover:true）时 handed_over 并由 recoverOrphanWaiting 推进。
+export function cleanupPendingAgentTasks({ olderThanHours, all = false, handoverBound = false } = {}) {
   const ttl = olderThanHours != null && Number.isFinite(+olderThanHours) && +olderThanHours > 0 ? +olderThanHours : Math.max(1, +getSetting('agent.taskTtlHours', 24) || 24);
   const cut = new Date(Date.now() - ttl * 3600e3).toISOString();
   const rows = all ? q("SELECT id, run_id FROM agent_tasks WHERE status='pending'") : q("SELECT id, run_id FROM agent_tasks WHERE status='pending' AND created_at < ?", cut);
-  let cancelled = 0, handedOver = 0;
+  let cancelled = 0, handedOver = 0, boundKept = 0;
   for (const t of rows) {
-    if (t.run_id) handedOver += run("UPDATE agent_tasks SET status='handed_over' WHERE id=? AND status='pending'", t.id).changes;
-    else cancelled += run("UPDATE agent_tasks SET status='cancelled' WHERE id=? AND status='pending'", t.id).changes;
+    if (t.run_id) {
+      if (!handoverBound) { boundKept++; continue; }
+      handedOver += run("UPDATE agent_tasks SET status='handed_over' WHERE id=? AND status='pending'", t.id).changes;
+    } else cancelled += run("UPDATE agent_tasks SET status='cancelled' WHERE id=? AND status='pending'", t.id).changes;
   }
   const rec = recoverOrphanWaiting();
-  return { ok: true, ttlHours: ttl, cancelled, handedOver, ...rec };
+  return { ok: true, ttlHours: ttl, cancelled, handedOver, ...(boundKept ? { boundKept } : {}), ...rec };
 }
 
 // 跳过节点（台账 F-03）：先把 generation +1 停掉旧执行器（其等待/在途调用一律失效、不得再回写），

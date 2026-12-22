@@ -13,8 +13,8 @@ import { embed, cosine } from '../server/search.mjs';
 import { parseCrossref, parseSemanticScholar, parsePubMedSummary, parseDblp, parseOpenReview } from '../server/tracker/metasources.mjs';
 import { handleRpc, TOOLS } from '../scripts/mcp-server.mjs';
 import { normalizePricing, priceFor, costOf, budgetCheck } from '../server/llm/pricing.mjs';
-import { llmCall, budgetStatus, pricingNow, routeFor, clearAgentPresence } from '../server/llm/index.mjs';
-import { setRunRoute, recoverOrphanWaiting, cleanupPendingAgentTasks } from '../server/pipeline/engine.mjs';
+import { llmCall, budgetStatus, pricingNow, routeFor, routerState, clearAgentPresence } from '../server/llm/index.mjs';
+import { setRunRoute, recoverOrphanWaiting, cleanupPendingAgentTasks, fallbackStaleWaiting, routeOfRun } from '../server/pipeline/engine.mjs';
 import { syncMathUniverse, injectIntoMainHtml, buildAiProgress } from '../server/mathuniverse.mjs';
 import { pumpDigest, digestCounts, digestSystem } from '../server/tracker/digest.mjs';
 import { risOne, zoteroJson, exportPaper } from '../server/export/index.mjs';
@@ -314,19 +314,33 @@ test('routes: 成本预算熔断（llmCall 拒绝调用）/ 设置可写 / 用�
   assert.equal(u.json.pricing.default.in, 0);
 });
 
-test('routes: 路由默认策略（有模型走 provider）+ 运行中切通道 + 孤儿/过期任务回收（R5-3）', async () => {
-  clearAgentPresence(); setSetting('tracker.agentOnly', false);
+test('routes: 默认 Agent 路由（手动导入/手动激活走 provider）+ 运行中切通道 + 孤儿/过期任务回收（R5-3/R7）', async () => {
+  clearAgentPresence(); run("DELETE FROM settings WHERE key='tracker.agentOnly'");
   assert.equal(routeFor('tracker'), 'agent', '无模型时回落 Agent');
+  assert.equal(routeOfRun({ kind: 'tracker', trigger: 'tracker-auto' }), 'agent');
+  assert.equal(fallbackStaleWaiting().skipped, 'disabled', '默认不自动把等待 Agent 的运行交还 provider');
   run("INSERT INTO providers(id,name,protocol,base_url,api_key,enabled,extra,sort,created_at) VALUES(?,?,?,?,?,?,?,?,?)", 'pv_r5', 'r5', 'openai', 'http://127.0.0.1:1/v1', '', 1, '{}', 0, new Date().toISOString());
   run("INSERT INTO models(provider_id,id,label,tier,enabled,context_window,max_output) VALUES(?,?,?,?,?,?,?)", 'pv_r5', 'm-r5', 'm-r5', 'low', 1, 128000, 6000);
   try {
-    assert.equal(routeFor('tracker'), 'model', '有模型默认走 provider（tracker 类不再默认推给 Agent）');
-    assert.equal(routeFor('manual'), 'model');
+    // 新默认（R7）：有模型时后台自动任务仍交给 Agent；provider 只处理手动导入论文与手动激活
+    assert.equal(routeFor('tracker'), 'agent', '有模型但默认仍交给 Agent（后台自动任务）');
+    assert.equal(routeFor('manual'), 'model', '手动导入的论文走 provider');
+    assert.equal(routeFor('tracker', { manual: true }), 'model', '手动激活的运行/队列走 provider');
+    const rs = routerState();
+    assert.equal(rs.mode, 'agent', '默认路由模式为 agent'); assert.equal(rs.manualRoute, 'model', '有模型时手动路由为 model');
+    assert.equal(routeOfRun({ kind: 'manual', trigger: 'manual' }), 'model', '手动导入论文走 provider');
+    assert.equal(routeOfRun({ kind: 'tracker', trigger: 'manual' }), 'model', '手动点精读/手动解读走 provider');
+    assert.equal(routeOfRun({ kind: 'tracker', trigger: 'tracker-manual' }), 'model', '追踪器手动激活走 provider');
+    assert.equal(routeOfRun({ kind: 'tracker', trigger: 'tracker-auto' }), 'agent', '后台自动任务走 Agent');
+    assert.equal(routeOfRun({ kind: 'manual', trigger: 'manual', force: 'agent' }), 'agent', '显式 force 优先');
+    assert.equal(routeOfRun({ kind: 'tracker', trigger: 'tracker-auto', force: 'model' }), 'model', '显式 force 优先');
+    setSetting('tracker.agentOnly', false);
+    assert.equal(routeFor('tracker'), 'model', '显式 tracker.agentOnly=false 时后台自动任务才走 provider');
+    assert.equal(routerState().mode, 'model');
     setSetting('tracker.agentOnly', true);
     assert.equal(routeFor('tracker'), 'agent', '显式强制 Agent 时仍走 Agent');
-    setSetting('tracker.agentOnly', false);
   } finally {
-    run('DELETE FROM models WHERE provider_id=?', 'pv_r5'); run('DELETE FROM providers WHERE id=?', 'pv_r5'); setSetting('tracker.agentOnly', false);
+    run('DELETE FROM models WHERE provider_id=?', 'pv_r5'); run('DELETE FROM providers WHERE id=?', 'pv_r5'); run("DELETE FROM settings WHERE key='tracker.agentOnly'");
   }
   const nowIso = new Date().toISOString();
   run("INSERT INTO papers(id,source,kind,title,status,collections,tags,sources,meta,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)", 'p_r5', 'manual', 'paper', 'R5 probe paper', 'new', '["inbox"]', '[]', '["manual"]', '{}', nowIso, nowIso);
@@ -364,6 +378,15 @@ test('routes: 路由默认策略（有模型走 provider）+ 运行中切通道 
   assert.ok(cl.cancelled >= 1);
   assert.equal(q1("SELECT status FROM agent_tasks WHERE id='at_r5_old_free'").status, 'cancelled');
   assert.equal(q1("SELECT status FROM agent_tasks WHERE id='at_r5_fresh'").status, 'pending');
+  // 绑定运行的任务：默认清理不自动交还 provider（保留 pending）；仅显式 handoverBound 才 handed_over
+  run("INSERT INTO runs(id,paper_id,kind,status,progress,current,trigger,config,stats,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)", 'run_r5_bound', 'p_r5', 'tracker', 'running', 0.3, 'block02', 'tracker-auto', JSON.stringify({ mode: 'agent' }), '{}', nowIso);
+  run("INSERT INTO agent_tasks(id,run_id,paper_id,node_key,title,instruction,status,est_tokens,created_at) VALUES(?,?,?,?,?,?,?,?,?)", 'at_r5_bound_old', 'run_r5_bound', 'p_r5', 'block02', 'block02', 'do it', 'pending', 10, '2026-01-01T00:00:00.000Z');
+  const clBound = cleanupPendingAgentTasks({ olderThanHours: 24 });
+  assert.equal(q1("SELECT status FROM agent_tasks WHERE id='at_r5_bound_old'").status, 'pending', '默认清理保留绑定运行的 pending 任务');
+  assert.equal(clBound.handedOver, 0);
+  const clHand = cleanupPendingAgentTasks({ olderThanHours: 24, handoverBound: true });
+  assert.equal(q1("SELECT status FROM agent_tasks WHERE id='at_r5_bound_old'").status, 'handed_over', '显式 handoverBound 才交还 provider');
+  assert.equal(clHand.handedOver, 1);
   for (let i = 0; i < 60; i++) { const st = q1('SELECT status FROM runs WHERE id=?', 'run_r5_orphan').status; if (st !== 'queued' && st !== 'running' && st !== 'waiting_agent') break; await new Promise(r => setTimeout(r, 50)); }
   assert.notEqual(q1('SELECT status FROM runs WHERE id=?', 'run_r5_orphan').status, 'waiting_agent', '孤儿运行应被重新入队并离开等待态');
   run("UPDATE agent_tasks SET status='cancelled' WHERE status='pending'");
@@ -468,9 +491,9 @@ test('routes: 采集阶段速读（模型提示含输出约束、真实落 brief
     setSetting('tracker.schedule', { autoDigest: true, digestPerRound: 10, dailyDigestBudget: 5, maxDigestPending: 24 });
     const r5 = await pumpDigest();
     assert.equal(r5.created, 1, '配额有余量时应消化 p_dg5');
-    // Agent 模式（无可用模型）：生成含输出要求的 digest 任务
-    run("UPDATE models SET enabled=0 WHERE provider_id='pv_dg'");
-    assert.equal(routeFor('tracker'), 'agent');
+    // 默认 Agent 路由（R7：模型仍启用、tracker.agentOnly 未显式关闭）：生成含输出要求的 digest 任务
+    run("DELETE FROM settings WHERE key='tracker.agentOnly'");
+    assert.equal(routeFor('tracker'), 'agent', '有模型但默认仍走 Agent');
     addPaper('p_dg6', 'tracker', 'confirmed', '["inbox"]');
     setSetting('tracker.schedule', { autoDigest: true, digestPerRound: 10, dailyDigestBudget: 200, maxDigestPending: 24 });
     const r6 = await pumpDigest();
@@ -481,7 +504,7 @@ test('routes: 采集阶段速读（模型提示含输出约束、真实落 brief
     const off = await pumpDigest();
     assert.equal(off.reason, '已关闭自动速读');
   } finally {
-    clearAgentPresence(); setSetting('tracker.agentOnly', false); setSetting('llm.fake', false);
+    clearAgentPresence(); run("DELETE FROM settings WHERE key='tracker.agentOnly'"); setSetting('llm.fake', false);
     setSetting('tracker.schedule', oldSched && Object.keys(oldSched).length ? oldSched : { enabled: false });
     run("DELETE FROM briefs WHERE paper_id LIKE 'p_dg%'");
     run("DELETE FROM agent_tasks WHERE paper_id LIKE 'p_dg%' OR id='at_dg_pending'");

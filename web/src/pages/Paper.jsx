@@ -19,7 +19,8 @@ export default function Paper({ id }) {
   const p = d.data?.paper; const r = p?.reading;
   const reading = useMemo(() => { try { return typeof r === 'string' ? JSON.parse(r) : r || null; } catch { return null; } }, [r]);
   const jump = (pg) => { setPage(+pg || 1); setTab('pdf'); };
-  // force: 'model' 强制走外部 provider（手动解读）；'agent' 强制交给 Agent；不传则按论文归属自动决定
+  // 默认 Agent 处理后台任务；手动导入论文与手动激活（开始精读/手动解读）由 provider 执行（有模型时）
+  // force: 'model' 强制走外部 provider（手动解读）；'agent' 强制交给 Agent；不传则按新默认路由决定
   const analyze = async (reread, force) => { try { const res = await post(`/api/papers/${id}/analyze`, { reread, force }); refreshBoot(); if (!res.done) nav('/run/' + res.id); else toast('该论文已有完成的精读'); } catch (e) { toast(e.message, 'err'); } };
   const remove = async () => { if (!confirm('确认删除该论文及其精读结果？')) return; try { await del('/api/papers/' + id); refreshBoot(); toast('已删除'); nav('/library'); } catch (e) { toast(e.message, 'err'); } };
   // 多源元数据补全（R4-2）：按 DOI/标题查 Crossref / Semantic Scholar / PubMed / DBLP / OpenReview，只补空白字段
@@ -41,7 +42,7 @@ export default function Paper({ id }) {
       </div>
       <div className="actions">
         <Btn primary onClick={() => analyze(!!reading)}>{reading ? '重新精读' : activeRun ? '精读中…' : '开始精读'}</Btn>
-        {/* 两类论文都可以手动指定解读通道：默认按归属走，点这里可强制改走外部 provider */}
+        {/* 手动导入论文与点「开始精读」的手动激活在有模型时默认走 provider；「交给 Agent」可强制改派 Agent */}
         <Btn onClick={() => analyze(true, 'model')} title="强制由外部 provider 直接解读（不进 Agent 等待队列）">手动解读</Btn>
         <Btn ghost onClick={() => analyze(true, 'agent')} title="强制交给 Agent 解读">交给 Agent</Btn>
         {reading && <Select onChange={e => e.target.value && dl(`/api/papers/${id}/export?format=${e.target.value}`)} defaultValue=""><option value="">导出…</option>{FORMATS.map(([k, l]) => <option key={k} value={k}>{l}</option>)}</Select>}

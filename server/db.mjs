@@ -147,8 +147,16 @@ CREATE INDEX IF NOT EXISTS idx_papers_has_reading ON papers(id) WHERE reading IS
 // 全部改为覆盖/表达式索引，使聚合只读索引条目，不回表、不解析大 JSON。
 db.exec(`-- origin 分面：CASE 表达式与 api.mjs 中 paperFilter / listPapers 的写法逐字一致，SQLite 才能匹配到该索引
 CREATE INDEX IF NOT EXISTS idx_papers_origin ON papers((CASE WHEN source='tracker' THEN 'tracker' WHEN collections LIKE '%"event-materials"%' THEN 'event' ELSE 'manual' END));
--- 统计按月分布：GROUP BY substr(COALESCE(published_date, created_at),1,7), source 直接走索引顺序
-CREATE INDEX IF NOT EXISTS idx_papers_month ON papers(substr(COALESCE(published_date, created_at),1,7), source);
+-- 统计按月分布：GROUP BY substr(COALESCE(published_date, created_at),1,7), source 走索引顺序。
+-- 2026-12-22 首屏冷读：表达式索引不含原始列时 SQLite 仍对每行 DeferredSeek 回表取 published_date/created_at（实测
+-- EXPLAIN 有 DeferredSeek+5 个 Column），/api/stats 首查会扫回整张 papers 表（183MB，OS 页缓存冷时 ~20s）；
+-- 把原始列并入索引后才显示 COVERING INDEX；旧定义由下方迁移重建。
+CREATE INDEX IF NOT EXISTS idx_papers_month ON papers(substr(COALESCE(published_date, created_at),1,7), source, published_date, created_at);
+-- 速读候选（pumpDigest）：只覆盖筛选/排序列，内层子查询只读索引；外层再按 id 取 ≤8 篇详情。
+-- 没有它时 ORDER BY 计算列 + SELECT 多列导致整表回表并排序 1.2 万篇，实测单次 7.6s（每 60s tick 一次）。
+CREATE INDEX IF NOT EXISTS idx_papers_digest ON papers(status, created_at DESC, source, tracker_status, collections, id);
+-- 速读候选的 NOT EXISTS（待处理 digest 任务）按 paper_id 点查；没有它时 1.2 万候选 × 24 条 pending 全部扫 agent_tasks（190MB）
+CREATE INDEX IF NOT EXISTS idx_agent_tasks_digest_pending ON agent_tasks(paper_id) WHERE node_key='digest' AND status='pending';
 -- 统计评分分布：只取 3 个分数，索引仅覆盖有 reading 的 61 行，避免读取整段 reading 大 JSON
 CREATE INDEX IF NOT EXISTS idx_papers_scores ON papers(json_extract(reading,'$.innovation'), json_extract(reading,'$.reproducibility.overall'), json_extract(reading,'$.importance')) WHERE reading IS NOT NULL;
 -- 图谱默认排序：importance 降序 + published_date 降序
@@ -181,11 +189,27 @@ CREATE INDEX IF NOT EXISTS idx_ti_bursts ON tracker_items(kind, status, event_da
 CREATE INDEX IF NOT EXISTS idx_ti_level_date ON tracker_items(breakthrough_level DESC, event_date DESC);
 -- 集合仓库列表：role 过滤 + event_date/level 排序（原先 457 条命中后临时 B 树排序 + 回表，~110ms）
 CREATE INDEX IF NOT EXISTS idx_ti_role_date ON tracker_items(json_extract(payload,'$.role'), event_date DESC, breakthrough_level DESC);
--- /api/stats 与 /api/usage 的 llm_calls 聚合：覆盖索引，避免 3.9 万行（8.5MB）扫三遍（~240ms/次）
-CREATE INDEX IF NOT EXISTS idx_llm_calls_agg ON llm_calls(provider, model, tier, tokens_in, tokens_out, ok, ms);
-CREATE INDEX IF NOT EXISTS idx_llm_calls_day ON llm_calls(substr(ts,1,10), tokens_in, tokens_out);
+-- /api/stats 与 /api/usage 的 llm_calls 聚合覆盖索引（原 idx_llm_calls_agg / idx_llm_calls_day 不含 cost，
+-- SUM(cost) 需要逐行回表读取 44k 行 llm_calls，冷页实测 11s+、/api/stats 首屏卡 13–29s）。
+-- 2026-12-22 首屏加载优化：把 cost 并入覆盖索引，并按日/月预算查询补表达式覆盖索引，聚合与预算只读索引、不再回表；
+-- 旧索引被新索引完全覆盖，DROP 掉避免规划器选中窄索引后又回表以及重复占用空间/写入。
+CREATE INDEX IF NOT EXISTS idx_llm_calls_full ON llm_calls(provider, model, tier, tokens_in, tokens_out, ok, ms, cost);
+-- 日聚合/日预算：末尾带 ts —— 只有包含 ts 时 SQLite 才把该索引认作覆盖索引（否则每行 DeferredSeek 回表取 ts，实测仅省一半）
+CREATE INDEX IF NOT EXISTS idx_llm_calls_day_full ON llm_calls(substr(ts,1,10), tokens_in, tokens_out, cost, ts);
+CREATE INDEX IF NOT EXISTS idx_llm_calls_month_cost ON llm_calls(substr(ts,1,7), cost);
+DROP INDEX IF EXISTS idx_llm_calls_agg;
+DROP INDEX IF EXISTS idx_llm_calls_day;
+DROP INDEX IF EXISTS idx_llm_calls_day_cost;
 -- /api/runs 列表轻量摘要（2026-12-17）：覆盖索引免去 200 条运行 × 18 节点 = 3600 次回表（nodes 表 138MB，冷页首查 2.7s → 索引全扫）
 CREATE INDEX IF NOT EXISTS idx_nodes_list ON nodes(run_id, idx, key, title, status, model);`);
+// 迁移（2026-12-22）：旧 idx_papers_month 只有 (表达式, source)，/api/stats 按月分布仍回表读整张 papers 表（冷页 ~20s）；
+// 检测到旧定义就地重建为含 published_date/created_at 的覆盖索引（已是新定义时跳过，不重复重建）
+{
+  const idx = q1("SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_papers_month'");
+  if (idx && !/source,\s*published_date,\s*created_at\)\s*$/i.test(String(idx.sql || '').trim())) {
+    db.exec('DROP INDEX idx_papers_month; CREATE INDEX idx_papers_month ON papers(substr(COALESCE(published_date, created_at),1,7), source, published_date, created_at);');
+  }
+}
 // 速读（digest）：AI 进展材料的 agent 轻量只读结果。与 18 节点精读（docs/agent_tasks 大字段）分开：
 // 每篇约 0.5KB，替代 200~300KB 的 deep-read 产出；「每日更新的 AI 进展材料不走管线」改造（2026-12-15）。
 db.exec(`CREATE TABLE IF NOT EXISTS briefs (paper_id TEXT PRIMARY KEY, one_line TEXT, points TEXT, why TEXT, caveats TEXT, tags TEXT, data TEXT, via TEXT, reviewer TEXT, created_at TEXT, updated_at TEXT);

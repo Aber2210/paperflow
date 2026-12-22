@@ -86,20 +86,25 @@ export const agentPresenceActive = () => agentPresence().active;
 export function clearAgentPresence() { setSetting(PRESENCE_KEY, null); return agentPresence(); }   // 手动结束 Agent 会话（立即回落 provider 模式）
 
 export function mode() {
-  const has = activeModels().length > 0;
-  if (agentPresenceActive()) return 'agent';       // 定时任务 / Agent 正在运行 → Agent 模式
-  return has ? 'model' : 'agent';                  // 否则 → provider（模型）模式；没配模型时仍只能 Agent 接管
+  // 默认处理通道（与 routeFor('tracker') 一致）：默认 Agent；仅在显式允许自动任务走 provider
+  // （tracker.agentOnly === false 且存在可用模型）时才显示模型模式。
+  return routeFor('tracker') === 'model' ? 'model' : 'agent';
 }
-// 按运行种类决定路由（R5-3 新口径，解决「每天更新都积压大量待 Agent 认领任务」）：
-//   默认：有可用模型 → model（由 provider 处理）；无模型才回落 agent。
-//   Agent 会话租约有效期内（agentPresenceActive）→ agent（由会话中的 Agent / subagent 完成）。
-//   tracker.agentOnly=true 显式开启 → tracker 类（追踪论文 / 事件材料 / digest / judge）强制 agent（旧行为保留为开关）。
-//   manual —— 手工导入的论文：有模型时同样走 provider（直连通道由 startRun 决定 lane）。
-export function routeFor(kind) {
-  const has = activeModels().length > 0;
+// 按运行种类/触发方式决定路由（2026-12-22 晚用户指示：默认 Agent 处理）：
+//   · 默认 Agent：追踪器自动采集/自动深读/每日速读/评审/事件核查等后台任务交给 Agent（task 队列）。
+//   · 外部 provider 只处理两类主动操作：
+//       ① 手动导入的论文（kind === 'manual'，直连通道）；
+//       ② 手动激活的运行/流水线队列（opts.manual === true：点「精读 / 开始精读 / 批量精读 / 精读未读材料 / 手动解读」等）。
+//   · force:'model' / force:'agent' 与运行中「切模型 / 切 Agent」由调用方显式指定。
+//   · Agent 会话租约有效期内一律 Agent。
+//   · 兼容开关 tracker.agentOnly === false：显式允许自动 tracker 任务也走 provider（默认不开启）。
+export function routeFor(kind, { manual = false } = {}) {
   if (agentPresenceActive()) return 'agent';
-  if (getSetting('tracker.agentOnly', false) === true) return 'agent';
-  return has ? 'model' : 'agent';
+  const has = activeModels().length > 0;
+  if (!has) return 'agent';
+  if (kind === 'manual') return 'model';
+  if (manual) return 'model';
+  return getSetting('tracker.agentOnly', true) === false ? 'model' : 'agent';
 }
 
 export function routerState() {
@@ -108,7 +113,11 @@ export function routerState() {
   const g = { low: [], medium: [], high: [] }; for (const x of models) g[x.tier]?.push(x);
   const presence = agentPresence();
   return {
-    mode: presence.active ? 'agent' : (models.length ? 'model' : 'agent'), presence, providers: rp.length, enabledProviders: rp.filter(p => p.enabled).length,
+    // 默认模式按路由口径给出（默认 Agent；tracker.agentOnly=false 且模型可用时为 model），
+    // 另给 manualRoute 表示手动导入/手动激活是否可走 provider（供界面文案使用）。
+    mode: routeFor('tracker'),
+    manualRoute: models.length ? 'model' : 'agent',
+    presence, providers: rp.length, enabledProviders: rp.filter(p => p.enabled).length,
     models: models.map(x => ({ provider: x.provider.name, providerId: x.provider.id, protocol: x.provider.protocol, id: x.model.id, label: x.model.label || x.model.id, tier: x.tier })),
     high: g.high.length, low: g.low.length, medium: g.medium.length,
     pendingAgent: q1('SELECT COUNT(*) c FROM agent_tasks WHERE status=?', 'pending')?.c || 0,

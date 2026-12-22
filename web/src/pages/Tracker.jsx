@@ -95,7 +95,9 @@ export default function Tracker() {
       <div className="small muted">当前状态：{o.backfilled ? `已于 ${fmt.day(o.backfilled.at)} 回填` : '尚未回填'} · 调度：{o.schedule?.enabled ? `每日 ${o.schedule.time}` : '关闭'}</div>
       <div className="row right"><Btn onClick={() => setBackfill(false)}>取消</Btn><Btn primary onClick={async () => { try { await post('/api/tracker/backfill', { since: since || undefined }); setBackfill(false); toast('回填已启动'); } catch (e) { toast(e.message, 'err'); } }}>开始回填</Btn></div>
     </Modal>
-    <Modal open={sched} onClose={() => setSched(false)} title="追踪调度" width={600}><ScheduleForm s={o.schedule} hasToken={!!boot.settings?.['tracker.githubToken']} onClose={() => setSched(false)} onSave={async v => { const token = v.githubToken; delete v.githubToken; await put('/api/settings', token ? { 'tracker.schedule': v, 'tracker.githubToken': token } : { 'tracker.schedule': v }); setSched(false); ov.refresh(); refreshBoot(); }} /></Modal>
+    <Modal open={sched} onClose={() => setSched(false)} title="追踪调度" width={600}><ScheduleForm s={o.schedule} autoModel={boot.settings?.['tracker.agentOnly'] === false} hasToken={!!boot.settings?.['tracker.githubToken']} onClose={() => setSched(false)} onSave={async (v, autoModel) => { const token = v.githubToken; delete v.githubToken; const settings = { 'tracker.schedule': v, 'tracker.agentOnly': !autoModel };
+      if (token) settings['tracker.githubToken'] = token;
+      await put('/api/settings', settings); setSched(false); ov.refresh(); refreshBoot(); }} /></Modal>
   </>;
 }
 
@@ -370,8 +372,8 @@ function Queue({ o, onGo }) {
         <Stat label="精读中" value={fmt.n(o.counts.reading)} tone="info" />
         <Stat label="已精读" value={fmt.n(o.counts.read)} tone="ok" />
       </div>
-      <div className="small muted mt">调度：{o.schedule?.enabled ? `每日 ${o.schedule.time} 扫描（回看 ${o.schedule.lookbackDays} 天）` : '关闭'} · 自动入队精读 <b>{o.schedule?.autoDeepRead === true ? `开启（并发 ${o.schedule.deepReadConcurrency}）` : '已关闭'}</b> · 当前路由 {o.mode === 'model' ? 'provider 模型' : 'Agent 接管'}</div>
-      <div className="err mt" style={{ background: 'var(--info-bg)', color: 'var(--info)' }}>口径：<b>默认路由</b>——配置了可用模型时，新收录论文与每日速读默认由外部 provider 处理；无模型、Agent 会话租约有效或设置 <code>tracker.agentOnly=true</code> 时由 Agent 接管（速读/评审生成 Agent 任务，精读在「精读」按钮触发后等待接管）。运行中可在流水线对该运行手动切换通道。自动入队精读默认关闭，需在「调度设置 → 自动深读与队列」打开；每日材料速读在采集完成后立即触发，切回模型时未认领的 digest 任务自动取消并由模型接手。</div>
+      <div className="small muted mt">调度：{o.schedule?.enabled ? `每日 ${o.schedule.time} 扫描（回看 ${o.schedule.lookbackDays} 天）` : '关闭'} · 自动入队精读 <b>{o.schedule?.autoDeepRead === true ? `开启（${o.mode === 'model' ? 'provider 队列' : '交 Agent'} · 并发 ${o.schedule.deepReadConcurrency}）` : '已关闭'}</b> · 当前路由 {o.mode === 'model' ? 'provider 模型（agentOnly=false）' : 'Agent 默认'}</div>
+      <div className="err mt" style={{ background: 'var(--info-bg)', color: 'var(--info)' }}>口径：<b>默认 Agent</b>——后台自动任务（每日速读、追踪评审、自动深读、采集后的新论文与事件材料）交给 Agent 队列；<b>外部 provider 只处理手动导入的论文与手动激活的运行/流水线队列</b>（点「精读 / 批量精读 / 手动解读」等触发时走 provider，需有可用模型）。无模型或 Agent 会话租约有效时同样走 Agent；显式设置 <code>tracker.agentOnly=false</code> 可让后台自动任务也走 provider。运行中可在流水线对该运行手动切换通道。自动入队精读默认关闭，需在「调度设置 → 自动深读与队列」打开；每日材料速读在采集完成后立即触发，Agent 模式下生成 digest 待认领任务（按上限限流），模型模式下由 provider 直接写入 briefs 并取消未认领的 digest 任务。</div>
       <div className="row mt" style={{ gap: 24, flexWrap: 'wrap' }}>
         <div className="grid g2" style={{ flex: '1 1 320px' }}>
           <Stat label="集合仓库待精读" value={fmt.n(o.counts.queueHub)} sub="AI 攻克难题条目" tone={o.counts.queueHub ? 'warn' : undefined} />
@@ -385,19 +387,27 @@ function Queue({ o, onGo }) {
         <Stat label="已速读" value={fmt.n(D.briefed)} tone="ok" />
         <Stat label="今日已速读" value={fmt.n(D.today)} tone={D.today ? 'ok' : undefined} sub={`每日配额 ${D.dailyBudget || '不限'}`} />
         <Stat label="今日新增待速读" value={fmt.n(D.remainingToday)} tone={D.remainingToday ? 'warn' : undefined} sub={D.running ? '速读进行中…' : '采集完成即消化'} />
-        <Stat label="待认领速读任务" value={fmt.n(D.pending)} tone={D.pending ? 'warn' : undefined} sub="仅 Agent 会话活跃时生成（agent-bridge next）" />
+        <Stat label="待认领速读任务" value={fmt.n(D.pending)} tone={D.pending ? 'warn' : undefined} sub="Agent 模式（默认）生成，等待 agent-bridge next 领取" />
       </div>
-      <div className="small muted mt">每日采集（runScan 完成）即触发消化当日新增论文与事件材料（已确认 tracker 论文 + event-materials），写入 briefs 表（不走 18 节点精读管线）：模型模式由 provider 逐篇生成速读、按今日实际写入计配额（0=不限）；Agent 模式（无模型 / 租约有效 / 强制 Agent）生成 `digest` 任务等待 `node scripts/agent-bridge.mjs next` 领取；切回模型时未认领的 digest 任务自动取消并由模型接手，不再堆积队列。</div>
+      <div className="small muted mt">每日采集（runScan 完成）即触发消化当日新增论文与事件材料（已确认 tracker 论文 + event-materials），写入 briefs 表（不走 18 节点精读管线）：<b>默认 Agent 模式</b>为未速读材料生成 `digest` 待认领任务（上限 maxDigestPending，按今日新建任务数计配额），由 `node scripts/agent-bridge.mjs next` 领取；显式设为模型模式（<code>tracker.agentOnly=false</code>）时由 provider 逐篇生成速读直接写 briefs、按今日实际写入计配额（0=不限），并取消未认领的 digest 任务，不再堆积队列。</div>
       {D.last && <div className="small muted mt">上次速读：{fmt.ago(D.last.at)} · {D.last.mode === 'model' ? '模型' : 'Agent'} · 产出 {fmt.n(D.last.created)}{D.last.errors?.length ? ` · 失败 ${D.last.errors.length}` : ''}</div>}
     </Card>
   </div>;
 }
-function ScheduleForm({ s, onSave, onClose, hasToken }) {
+function ScheduleForm({ s, onSave, onClose, hasToken, autoModel }) {
   const [f, setF] = useState(s || {}); useEffect(() => setF(s || {}), [s]);
+  const [autoM, setAutoM] = useState(!!autoModel);
   const [tok, setTok] = useState('');
   const set = (patch) => setF(o => ({ ...o, ...patch }));
   return <div className="grid" style={{ gap: 10 }}>
-    <div className="small muted">保存后立即生效。路由规则：有启用模型时默认由 provider 模型执行，仅当 Agent 会话租约有效（定时任务 / Agent 会话运行中）或无可用模型时切到 Agent；<b>每日采集完成后立即消化当日新增论文与事件材料</b>（模型模式直接写 briefs；Agent 模式生成待认领任务，切回模型时自动取消未认领任务并由模型接手），运行中可在流水线手动切换通道。</div>
+    <div className="small muted">保存后立即生效。路由规则：<b>默认 Agent 处理</b>（后台自动任务进入待认领队列）；有可用模型时手动导入的论文与手动激活的运行/队列走 provider；无模型或 Agent 会话租约有效时走 Agent；开启下方「模型模式」开关（<code>tracker.agentOnly=false</code>）才让后台自动任务也走 provider。<b>每日采集完成后立即消化当日新增论文与事件材料</b>（默认 Agent 模式生成待认领 digest 任务；模型模式直接写 briefs 并取消未认领任务），运行中可在流水线手动切换通道。</div>
+    <details className="setgrp" open>
+      <summary>路由模式</summary>
+      <div className="grid" style={{ gap: 10 }}>
+        <Toggle checked={autoM} onChange={setAutoM} label="后台自动任务也由 provider 执行（模型模式：tracker.agentOnly=false；默认关闭，交给 Agent）" />
+        <div className="small muted">关闭（默认）= Agent 处理后台自动任务（速读/评审/自动深读等生成待认领任务）；开启 = 后台自动任务与手动操作一样走 provider。有模型时手动导入的论文与手动激活的精读/精读未读材料始终走 provider。</div>
+      </div>
+    </details>
     <details className="setgrp" open>
       <summary>基本调度</summary>
       <div className="grid" style={{ gap: 10 }}>
@@ -412,14 +422,14 @@ function ScheduleForm({ s, onSave, onClose, hasToken }) {
     <details className="setgrp">
       <summary>自动深读与队列 <span className="muted">默认关闭：不自动入队，材料由 Agent 处理</span></summary>
       <div className="grid" style={{ gap: 10 }}>
-        <Toggle checked={f.autoDeepRead === true} onChange={v => set({ autoDeepRead: v })} label="自动对已确认论文启动精读（会提交给 provider 队列；默认关闭）" />
+        <Toggle checked={f.autoDeepRead === true} onChange={v => set({ autoDeepRead: v })} label="自动对已确认论文启动精读（默认交 Agent 队列；模型模式下走 provider 队列；默认关闭）" />
         <Field label="自动精读范围" hint="集合仓库 = OpenAI / Anthropic / DeepMind 在 GitHub 集中发布的「AI 攻克开放难题」成果"><Select value={f.deepReadScope || 'hub'} onChange={e => set({ deepReadScope: e.target.value })}><option value="hub">仅集合仓库条目（推荐）</option><option value="all">全部：集合仓库条目排完后再轮机构署名论文</option></Select></Field>
         <div className="grid g3">
           <Field label="在途上限 maxOutstandingRuns"><Input type="number" value={f.maxOutstandingRuns ?? 12} onChange={e => set({ maxOutstandingRuns: +e.target.value })} /></Field>
           <Field label="每轮准入 maxPapersPerRound"><Input type="number" value={f.maxPapersPerRound ?? 4} onChange={e => set({ maxPapersPerRound: +e.target.value })} /></Field>
           <Field label="每日运行配额（0=不限）"><Input type="number" value={f.dailyRunBudget ?? 0} onChange={e => set({ dailyRunBudget: +e.target.value })} /></Field>
         </div>
-        <Toggle checked={f.autoDigest !== false} onChange={v => set({ autoDigest: v })} label="自动消化每日采集的新材料与论文（runScan 完成即触发；模型模式写 briefs，Agent 模式生成待认领任务）" />
+        <Toggle checked={f.autoDigest !== false} onChange={v => set({ autoDigest: v })} label="自动消化每日采集的新材料与论文（runScan 完成即触发；默认 Agent 模式生成待认领任务，模型模式由 provider 直接写 briefs）" />
         <div className="grid g3">
           <Field label="每轮速读条数 digestPerRound"><Input type="number" value={f.digestPerRound ?? 8} onChange={e => set({ digestPerRound: +e.target.value })} /></Field>
           <Field label="速读待处理上限 maxDigestPending"><Input type="number" value={f.maxDigestPending ?? 24} onChange={e => set({ maxDigestPending: +e.target.value })} /></Field>
@@ -441,6 +451,6 @@ function ScheduleForm({ s, onSave, onClose, hasToken }) {
       <Field label="GitHub Token（可选）" hint={hasToken ? '已配置；留空保持不变' : '未配置'}><Input type="password" autoComplete="off" placeholder={hasToken ? '******' : 'ghp_…（未认证限额 60 次/小时，认证后 5000）'} value={tok} onChange={e => setTok(e.target.value)} /></Field>
       <div className="small muted">Token 只发往 api.github.com，用于提高限额并读取 openai/math 的手稿 PDF。集合仓库条目里所有「已解决」都是仓库自述，不代表已被数学共同体认可。</div>
     </details>
-    <div className="row right"><Btn onClick={onClose}>取消</Btn><Btn primary onClick={() => onSave({ ...f, githubToken: tok.trim() })}>保存</Btn></div>
+    <div className="row right"><Btn onClick={onClose}>取消</Btn><Btn primary onClick={() => onSave({ ...f, githubToken: tok.trim() }, autoM)}>保存</Btn></div>
   </div>;
 }

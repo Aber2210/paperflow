@@ -88,9 +88,10 @@ export const labColor = (v) => { const id = labId(v); return id ? LABS[id].color
 export const LAB_COLORS = Object.fromEntries(Object.values(LABS).map(l => [l.name, l.color]));
 
 // 论文归属（后端 rowToPaper 派生的 origin 字段）：
-//   manual  —— 用户手工导入：唯一默认走外部 provider 直连解读的一类
-//   event   —— 事件台账核实后挂上的可读材料：AI 进展相关，不算「手动导入」，默认由模型解读
-//   tracker —— 追踪器自动收录：默认由模型解读（无模型/租约/强制 Agent 时交给 Agent）
+//   manual  —— 用户手工导入：有模型时由外部 provider 直连解读（不进 Agent 等待队列）
+//   event   —— 事件台账核实后挂上的可读材料：AI 进展相关，不算「手动导入」，后台自动任务默认由 Agent 解读
+//   tracker —— 追踪器自动收录：后台自动任务默认由 Agent 解读
+//   （手动点「精读 / 批量精读 / 手动解读」属于手动激活，有模型时由 provider 执行）
 export const ORIGINS = {
   manual: { label: '📥 手动导入', short: '手动', route: 'provider 直连', tone: 'idle' },
   event: { label: '📡 AI 进展材料', short: '事件材料', route: 'Agent 解读', tone: 'done' },
