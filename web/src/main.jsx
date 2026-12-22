@@ -1,0 +1,78 @@
+// PaperFlow 前端入口：应用外壳（侧栏 + 路由 + 全局状态）
+import React, { createContext, useContext, useEffect, useState, Component, lazy, Suspense } from 'react';
+import { createRoot } from 'react-dom/client';
+import '@xyflow/react/dist/style.css';
+import './styles.css';
+import { usePoll } from './api.js';
+import { AppCtx, useApp, nav, useRoute } from './app.jsx';
+import { Chip, Spin, useToast } from './ui.jsx';
+import Dashboard from './pages/Dashboard.jsx';
+import Library from './pages/Library.jsx';
+import Pipeline from './pages/Pipeline.jsx';
+import Paper from './pages/Paper.jsx';
+import Workflow from './pages/Workflow.jsx';
+import Tracker from './pages/Tracker.jsx';
+import Settings from './pages/Settings.jsx';
+import Exports from './pages/Exports.jsx';
+import ImportModal from './pages/blocks/ImportModal.jsx';
+// 图谱页与 d3-force 拆成独立 chunk，按需加载（首屏主包不包含 ~100KB 的力导向代码）
+const Graph = lazy(() => import('./pages/Graph.jsx'));
+
+class Boundary extends Component {
+  constructor(p) { super(p); this.state = { e: null }; }
+  static getDerivedStateFromError(e) { return { e }; }
+  render() { return this.state.e ? <div className="crash"><h2>页面渲染出错</h2><pre>{String(this.state.e.stack || this.state.e)}</pre><button className="btn primary" onClick={() => this.setState({ e: null })}>重试</button></div> : this.props.children; }
+}
+
+// 主定位是「可视化流水线式论文解读与管理」，AI 学术追踪是喂进流水线的一路论文来源，排在后面。
+const NAV = [['', '📊', '仪表盘'], ['library', '📚', '论文库'], ['pipeline', '🧭', '流水线'], ['tracker', '📡', 'AI 学术追踪'], ['graph', '🕸️', '关系图谱'], ['exports', '📦', '导出中心'], ['settings', '⚙️', '设置']];
+
+function Shell() {
+  const route = useRoute(); const [toast, toasts] = useToast();
+  const boot = usePoll('/api/bootstrap', 8000);
+  // 导入对话框挂在外壳层：切到其它菜单再回来不会丢会话（已填链接 / 导入结果 / 进行中的请求）
+  const [importOpen, setImportOpen] = useState(false); const [importTick, setImportTick] = useState(0);
+  useEffect(() => { if (route.parts[0] === 'library' && !route.parts[1] && route.query.get('import') === '1') setImportOpen(true); }, [route.path]);
+  useEffect(() => { document.title = 'PaperFlow · ' + (NAV.find(n => n[0] === (route.parts[0] || ''))?.[2] || ''); }, [route.parts[0]]);
+  const b = boot.data || { router: {}, collections: [], skills: [], prompts: [], settings: {}, labs: [], tracker: {}, activeRuns: [] };
+  const ctx = { boot: b, bootLoading: boot.loading, refreshBoot: boot.refresh, toast, nav, route, importOpen, openImport: () => setImportOpen(true), closeImport: () => setImportOpen(false), importTick };
+  const page = (() => {
+    const [a, id] = route.parts;
+    if (!a) return <Dashboard />;
+    if (a === 'library') return id ? <Paper id={id} /> : <Library />;
+    if (a === 'pipeline') return <Pipeline />;
+    // 任务无 run_id（如事件核查任务 run_id=null）时不应跳到 /run/null（台账 BL-34 F-7）
+    if (a === 'run') return id && id !== 'null' && id !== 'undefined' ? <Workflow id={id} /> : <div className="empty">运行不存在</div>;
+    if (a === 'tracker') return <Tracker />;
+    if (a === 'graph') return <Suspense fallback={<div className="empty"><Spin>加载关系图谱…</Spin></div>}><Graph /></Suspense>;
+    if (a === 'exports') return <Exports />;
+    if (a === 'settings') return <Settings tab={route.query.get('tab')} />;
+    return <div className="empty">页面不存在</div>;
+  })();
+  const waiting = b.router?.pendingAgent || 0; const active = b.activeCount ?? b.activeRuns?.length ?? 0;
+  const model = b.router?.mode === 'model';
+  const pres = b.router?.presence; const presT = pres?.active && pres.until ? new Date(pres.until).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }) : null;
+  return <AppCtx.Provider value={ctx}>
+    <div className="app">
+      <aside className="side">
+        <div className="brand" onClick={() => nav('/')}><span className="logo">PF</span><div><b>PaperFlow</b><span>论文深读解读器</span></div></div>
+        <nav>
+          {NAV.map(([k, i, l]) => <button key={k} className={'nav-i' + (route.parts[0] === k || (!k && !route.parts[0]) ? ' active' : '')} onClick={() => nav(k ? '/' + k : '/')}>
+            <span className="nav-ic">{i}</span><span>{l}</span>{k === 'pipeline' && waiting > 0 && <span className="nav-badge agent">{waiting}</span>}{k === 'pipeline' && active > 0 && <span className="nav-badge run">{active}</span>}
+          </button>)}
+          {b.activeRuns?.length > 0 && <div className="side-runs">{b.activeRuns.slice(0, 4).map(r => <button key={r.id} className="side-run" onClick={() => nav('/run/' + r.id)}><span className="dot run" /><span className="side-run-t">{r.paper?.title}</span><span className="side-run-p">{Math.round(r.progress * 100)}%</span></button>)}</div>}
+          <button className={'nav-i' + (importOpen ? ' active' : '')} onClick={() => setImportOpen(true)} title="导入论文（arXiv / DOI 链接，或上传 PDF / TeX）"><span className="nav-ic">＋</span><span>导入论文</span></button>
+        </nav>
+        <div className="side-f">
+          <Chip status={!boot.data ? 'idle' : model ? 'running' : 'waiting_agent'} label={!boot.data ? '读取状态…' : model ? 'Provider 模式' : 'Agent 模式'} />
+          <div className="side-sub">{!boot.data ? '正在获取路由状态…' : model ? `高档 ${b.router.high} · 低档 ${b.router.low} 个模型可用 · 空闲走 provider，Agent 会话运行时自动切换` : (presT ? `Agent 运行中 · 租约至 ${presT}（到期自动回落 provider）` : '未配置模型 · 任务交由 Agent')}</div>
+        </div>
+      </aside>
+      <main className="main">{page}</main>
+    </div>
+    <ImportModal open={importOpen} onClose={() => setImportOpen(false)} onDone={() => { setImportTick(t => t + 1); boot.refresh(); }} />
+    {toasts}
+  </AppCtx.Provider>;
+}
+
+createRoot(document.getElementById('root')).render(<Boundary><Shell /></Boundary>);

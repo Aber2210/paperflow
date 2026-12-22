@@ -1,0 +1,50 @@
+name: live
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '23 4 * * 1'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: live
+  cancel-in-progress: false
+
+jobs:
+  live:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Live external APIs (GitHub / OpenAlex / arXiv)
+        env:
+          PF_GITHUB_TOKEN: ${{ github.token }}
+          PF_GH_REPO: ${{ github.repository }}
+          PF_OPENALEX_MAILTO: ${{ secrets.PF_OPENALEX_MAILTO }}
+        run: node tests/live/live-apis.mjs
+
+      - name: Live LLM provider
+        env:
+          PF_LLM_BASE_URL: ${{ secrets.PF_LLM_BASE_URL }}
+          PF_LLM_API_KEY: ${{ secrets.PF_LLM_API_KEY }}
+          PF_LLM_MODEL: ${{ secrets.PF_LLM_MODEL }}
+        run: node tests/live/live-llm.mjs
+
+      - name: Upload live outputs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: live-out
+          path: tests/out
+          if-no-files-found: warn

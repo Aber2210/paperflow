@@ -1,0 +1,79 @@
+// PaperFlow 服务入口：静态前端 + API + SSE + 启动恢复 + 调度器
+import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
+import { ROOT, DATA_DIR, q, q1 } from './db.mjs';
+import { seedEvents } from './tracker/events.mjs';
+import { router } from './api.mjs';
+import { json } from './http.mjs';
+import { seed } from './skills.mjs';
+import { resumeInterrupted } from './pipeline/engine.mjs';
+import { startScheduler } from './tracker/index.mjs';
+
+seed();
+const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.json': 'application/json', '.svg': 'image/svg+xml', '.png': 'image/png', '.jpg': 'image/jpeg', '.ico': 'image/x-icon', '.woff2': 'font/woff2', '.map': 'application/json' };
+const dist = path.join(ROOT, 'web', 'dist');
+
+// CSP：本机的唯一执行面是前端，而前端渲染的外部内容（arXiv/OpenAlex 标题摘要、GitHub README、模型输出）
+// 全部不可信。前端已核实：无内联 <script>、无 eval、唯一 worker 是同源的 pdf.worker。
+// 因此 script-src 'self' 不会破坏功能，却能拦住注入的内联事件处理器（onerror 等）——XSS 从「可接管本机」降为「排版错乱」。
+// 见问题台账 S-01：这是 DOMPurify 落地前的第一道封堵。
+const CSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; worker-src 'self' blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
+// 本机服务无鉴权，浏览器侧的跨站请求是唯一可达的攻击面。Sec-Fetch-Site 由浏览器强制写入、脚本改不了；
+// curl / agent-bridge 不带该头，因此不受影响。
+const CROSS_SITE = (sf) => sf === 'cross-site' || sf === 'same-site';
+// Host 白名单（台账 F-01）：DNS rebinding 会把 evil.example 解析到 127.0.0.1，此时 Sec-Fetch-Site 仍是 same-origin、
+// 也没有 Origin，只有 Host 头是不可伪造的防线——非回环主机名一律 403。
+const LOCAL_HOST = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i;
+
+async function handler(req, res) {
+  const url = new URL(req.url, 'http://localhost');
+  let pathname; try { pathname = decodeURIComponent(url.pathname); } catch { pathname = url.pathname; }
+  if (!LOCAL_HOST.test(String(req.headers.host || '').trim())) return json(res, 403, { error: '禁止非本机 Host 访问' });
+  res.setHeader('X-Powered-By', 'PaperFlow');
+  res.setHeader('Content-Security-Policy', CSP);
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  if (pathname.startsWith('/api/')) {
+    if (CROSS_SITE(req.headers['sec-fetch-site'])) return json(res, 403, { error: '禁止跨站请求' });
+    const origin = req.headers.origin;
+    if (origin && !/^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/.test(origin)) return json(res, 403, { error: '禁止跨站来源' });
+    const m = router.match(req.method, pathname);
+    if (!m) return json(res, 404, { error: `未找到接口 ${req.method} ${pathname}` });
+    return m.handler(req, res, m.params, Object.fromEntries(url.searchParams));
+  }
+  if (req.method !== 'GET') return json(res, 405, { error: 'method not allowed' });
+  if (!fs.existsSync(path.join(dist, 'index.html'))) { res.writeHead(200, { 'Content-Type': MIME['.html'] }); return res.end('<!doctype html><meta charset="utf-8"><title>PaperFlow</title><body style="font-family:sans-serif;padding:40px"><h1>PaperFlow</h1><p>前端尚未构建。请在项目目录运行 <code>npm run build</code>（开发模式：<code>npm run dev</code>）。</p></body>'); }
+  let file = path.join(dist, pathname === '/' ? 'index.html' : pathname);
+  // 路径越界：此前只判断 file.startsWith(dist) 无分隔符，dist 同级前缀目录（dist-x/…）可绕过（台账 BL-24）。
+  const rel = path.relative(dist, file);
+  if (rel.startsWith('..') || path.isAbsolute(rel) || !fs.existsSync(file) || fs.statSync(file).isDirectory()) file = path.join(dist, 'index.html');
+  const ext = path.extname(file);
+  res.writeHead(200, { 'Content-Type': MIME[ext] || 'application/octet-stream', 'Cache-Control': ext === '.html' ? 'no-store' : 'max-age=3600' });
+  // 静态文件流错误兜底（文件在 stat 之后、读取之前消失等），避免未监听的 error 事件打挂进程
+  const rs = fs.createReadStream(file);
+  rs.on('error', () => { if (!res.headersSent) json(res, 500, { error: '文件读取失败' }); else res.destroy(); });
+  res.on('close', () => rs.destroy());
+  rs.pipe(res);
+}
+
+const server = http.createServer((req, res) => handler(req, res).catch(e => { try { json(res, 500, { error: e.message }); } catch {} }));
+process.on('uncaughtException', e => console.error('[uncaught]', e));
+process.on('unhandledRejection', e => console.error('[unhandled]', e));
+
+const start = (port, tries = 0) => new Promise((resolve) => {
+  const onError = (e) => { if (e.code === 'EADDRINUSE' && tries < 20) { server.close(); resolve(start(port + 1, tries + 1)); } else { console.error('启动失败', e.message); process.exit(1); } };
+  server.once('error', onError);
+  server.listen(port, '127.0.0.1', () => {
+    server.off('error', onError);
+    const resumed = resumeInterrupted();
+    startScheduler();
+    // 此处原先写成 q(...).c —— q() 返回数组，.c 恒为 undefined，所以启动日志永远打印 agent（误导排查）。
+    // 改为按「有启用模型」判定，与 llm/index.mjs 的 mode() 口径一致。
+    const mode = q1("SELECT COUNT(*) c FROM models m JOIN providers p ON p.id=m.provider_id WHERE m.enabled=1 AND p.enabled=1").c ? 'model' : 'agent';
+    try { const r = seedEvents(); if (r.seeded) console.log(`  事件台账：新增 ${r.seeded} 个事件`); } catch (e) { console.error('[events] seed', e.message); }
+  console.log(`\n  PaperFlow 已启动  →  http://127.0.0.1:${port}\n  数据目录 ${DATA_DIR} · 恢复未完成运行 ${resumed} 个 · LLM 模式 ${mode}\n`);
+    resolve(port);
+  });
+});
+const port = await start(+(process.env.PORT || 3000));

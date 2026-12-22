@@ -1,0 +1,153 @@
+# PaperFlow · 可视化工作流形态的论文深读解读器
+
+> AI 助手 / 新会话：先读 [`AGENTS.md`](AGENTS.md)，再在 `paperflow/` 下运行 `node scripts/context.mjs resume`（会话上下文落盘在 [`docs/AGENT-CONTEXT.md`](docs/AGENT-CONTEXT.md)；2026-12-14/15 历史文档已归档在 [`docs/archive/`](docs/archive/README.md)）。
+
+> 以「无限上下文策略」（见 [`../UNBOUNDED_CONTEXT_STRATEGY.md`](../UNBOUNDED_CONTEXT_STRATEGY.md)）驱动的论文精读系统：论文 → 结构化 → 18 节点可视化工作流 → 11 板块精读解读 → 多格式导出；无模型时由 Agent 接管；内置 AI 学术追踪（OpenAI / Anthropic / Google DeepMind + GitHub）。
+
+## 快速开始
+
+```bash
+cd paperflow
+npm install --registry=https://registry.npmmirror.com   # 已安装可跳过
+npm run build        # 构建前端到 web/dist
+npm start            # 启动 http://127.0.0.1:3000（端口占用时自动递增）
+```
+
+要求：Node ≥ 22.5（内置 `node:sqlite`，启动脚本已带 `--no-warnings`）。无任何外部数据库。
+
+## 页面
+
+| 路由 | 功能 |
+|---|---|
+| `/` 仪表盘 | 论文/精读/运行/Agent 待办指标、进行中的工作流、模型路由与降级链、来源/状态/领域/实验室/月度趋势/标签/评分多维看板、追踪器概览、活动流 |
+| `/library` 论文库 | 检索（FTS5）、分面筛选（状态/来源/领域/实验室/分诊）、分类管理、导入（arXiv/DOI 链接、PDF、TeX zip/tar.gz）、批量精读/导出/分类/删除、卡片/表格视图 |
+| `/library/:id` 论文详情 | 11 板块解读 + 页码证据点击跳转 PDF 原文、PDF 阅读器、原文结构、运行历史、关系、追踪信息、编辑、导出 |
+| `/run/:id` 工作流 | React Flow 画布（3 阶段 × 18 节点，SSE 实时状态）、节点详情（产出 / 上下文账本 / 模型与用量）、Agent 接管面板、事件日志、重试/取消/跳过 |
+| `/tracker` AI 学术追踪 | 「🎯 AI 攻克开放难题」集合仓库通道（OpenAI / Anthropic / DeepMind 在 GitHub 集中发布的成果，标注贡献方式与验证状态）；五路发现源并集 → 三级分诊；时间线、同期交卷（burst）、GitHub 仓库、覆盖审计、精读队列；全量回填 / 每日扫描 |
+| `/graph` 关系图谱 | d3-force 力导向图：语义 / 模型判定相关 / 引用 / 共享标签 / 同期交卷 五类边；默认隐藏无连接的孤立节点（可切换），滚轮缩放 |
+| `/exports` 导出中心 | 单篇 MD / JSON / HTML / DOCX / PPTX；批量 BibTeX / CSV / JSON；全库备份 zip |
+| `/settings` 设置 | Provider（3 协议）/ 自动获取模型 / 档位与降级链、提示词编辑、技能导入与自动拆解、研究背景、流水线参数、追踪源、Agent 接管面板、数据备份 |
+
+## AI 配置
+
+- **多 Provider、多协议**：`openai`（chat/completions，兼容 DeepSeek / Moonshot / Qwen / OpenRouter / Ollama / vLLM…）、`anthropic`（messages）、`gemini`（generateContent）。
+- **自动获取模型**：`POST /api/providers/:id/fetch-models` 拉取 `/models`，按模型名自动推断档位（`mini|flash|lite|nano|haiku` → 低档；`opus|pro|o1|o3|reason|70b…` → 高档；其余中档），可手动覆盖。
+- **自动高低档调度**：11 个板块节点走高档链（高→中→低降级），映射/评审/关系节点走低档链（低→中→高）。按各模型上下文窗口重新编译输入。
+- **Prompt 与 Skill 管理**：提示词在设置页直接编辑；技能导入 `SKILL.md` 后按标题自动拆解为通用步骤节点（`/api/skills/:id` 返回 workflow）。
+- **无模型 → Agent 接管**：见下。
+
+### Agent 接管（未配置模型时）
+
+每个 LLM 节点生成**自包含任务包**（系统指令 + 板块规范 + 按预算编译的材料 + 输出要求），运行进入 `waiting_agent` 并释放并发槽。三种桥接：
+
+```bash
+node scripts/agent-bridge.mjs next                 # 领取任务（指令落盘到 PAPERFLOW_TMP（默认系统临时目录）/paperflow/tasks/<id>.md）
+node scripts/agent-bridge.mjs submit <id> <文件>   # 提交 JSON 结果（与模型输出走相同校验）
+```
+
+HTTP：`POST /api/agent/next`（初版为 GET，兼容保留）、`POST /api/agent/tasks/:id/submit`；界面：运行页 / 设置 → Agent 接管面板可复制指令、粘贴结果。配置好模型后可「交接给模型」。
+
+## 导入
+
+- **链接**：`arxiv.org/abs/*`、arXiv PDF、DOI、OpenAlex 链接（自动抓元数据 + PDF + TeX 源码包，无需代理）。
+- **PDF**：pdf.js 文本抽取，按字号/编号识别章节与图注。
+- **TeX**：zip / tar.gz（arXiv e-print）/ 单 `.tex`；`\input` 展开、宏展开、数学符号 Unicode 化、交叉引用解析（`Figure n`）、章节层级继承。主文件只认 `.tex` 且 `\documentclass` 须在非注释行；源码首行含 `arXiv:xxxx.xxxxx` 时自动识别 arXiv 号——库里已有同一篇（如先传了 PDF）则把源码挂上去，不重复建档；库里没有则联网补全元数据（离线时退回仅按源码解析）。
+
+## AI 学术追踪
+
+> OpenAlex 匿名访问只能翻第 1 页（游标翻页从第 2 页起返回 401「API key required for cursor paging」）。要真正全量回填历史，需在 **设置 → 追踪 → OpenAlex** 填免费 API Key：`POST https://api.openalex.org/api-keys`，请求体 `{"email":"你的邮箱"}`，OpenAlex 会把 Key 发到邮箱。未填 Key 时回填只覆盖每个查询的首页，覆盖审计页会如实显示。
+>
+> **填完 Key 之后必须再点一次「全量回填历史」**——系统不会自动重跑。回填是幂等的：已入库的候选走快速去重，重复点击不会产生重复记录。2026-11-29 实测：全量回填 12 个查询 + 花名册 + 进展短语 + GitHub 共约 35 分钟，OpenAlex 当日花费约 $0.28（免费额度 $1/日）。
+>
+> **实验室发现的四条通道**
+> 1. OpenAlex 机构号（ROR）：最可靠，直接「确认」。
+> 2. OpenAlex 原始机构串：每个别名**单独查询**后合并（多个别名写进同一个过滤器会变成 AND 条件，Google 四个别名同时满足的论文为 0）。只靠机构串命中的也记为「确认」，抽查 22 条全部属实。
+> 3. arXiv 花名册：按已确认论文的作者查 arXiv，再下载首页 PDF 核验机构。作者查询必须写成 `au:姓 AND au:名`（`au:姓_首字母` 的写法永远 0 条，且会误匹配到同姓的别人）。
+> 4. GitHub 组织仓库：记为 `repo` 类条目，在追踪页「GitHub」标签下。
+>
+> **「AI 署名」判定**：`GPT-x / ChatGPT（含拼写变体）/ Gemini / Copilot / Llama / DeepSeek / Qwen / Grok`，以及带型号或厂商后缀的 `Claude Opus / Sonnet / Haiku / Claude AI / Claude (Anthropic)`。**单独的 "Claude" 是常见法语人名，不判为 AI**——早期规则把它一律拒绝，误杀了约 140 篇真人署名的论文，已通过「重评等级与 AI 署名」按钮批量恢复。
+>
+> 未配置模型（Agent 模式）时没有打分环节，「重大进展 / 已解决」默认恒为 0。追踪页提供「重评等级与 AI 署名」按钮（`POST /api/tracker/rescore`）：按标题/摘要中的 solved / first proof / counterexample / breakthrough 等短语分级，三级及以上标为已解决，结果进入「评审待复核」，同时对「AI 署名」条目做双向重判（新命中改判拒绝、此前误判的真人作者恢复）。
+>
+> **断点续跑**：服务重启会自动恢复未完成运行（ingest 等已完成节点不重跑，文档从缓存加载）；正在等待 Agent 的节点会从头重跑，旧的待处理任务作废并重新生成。
+>
+> **多 Agent 并行领取**：`POST /api/agent/next`（GET 兼容保留）是带租约的原子领取——领取即写入 `claimed_at`，20 分钟内其他 Agent 不会拿到同一任务；领取者若中途掉线，租约到期后任务自动重新发放。所以同时开多个 Agent 是安全的，不会互相白做。
+>
+> **自动精读与 Agent 模式**：`tracker.schedule.autoDeepRead`（默认关；设为 `true` 才自动入队）开启后会把已确认的追踪论文按并发 2 自动排入精读队列。精读范围由 `tracker.schedule.deepReadScope` 决定：默认 `hub`——**只精读集合仓库条目**（主结果优先于配套手稿）；设为 `all` 才会在集合仓库条目排完后继续轮到机构署名论文。模型模式下无人值守即可推进；Agent 模式下每个节点都要等 Agent 领取任务，机构署名论文有上万篇、每篇约 14 个节点，无法在短时间做完，建议先配置模型 Key，或只精读关心的论文。
+>
+> **调试**：`PAPERFLOW_DEBUG=1 npm start` 会在每次模型调用时打印节点、模型、材料项数、预算与编译后的上下文长度，便于定位「输入为什么没进模型」这类问题。
+| 源 | 内容 | 频率 |
+|---|---|---|
+| S1 OpenAlex 机构 ROR | 御三家机构论文（CS/数学/物理字段过滤） | 每日 |
+| S2 OpenAlex 原始机构串 | 补收 ROR 未挂载的论文 | 每日 |
+| S3 arXiv 花名册 + 首页核验 | 按作者花名册检索并下载首页 PDF 核验机构 | 每日（预算限制） |
+| S4 arXiv 进展短语 | solved / first proof / breakthrough 等重大进展 | 每日（可关） |
+| S5 GitHub 组织 | 仓库与推送动态 | 每日 |
+
+首次点击「全量回填历史」按实验室起点游标分页拉取全部历史；之后每日 `09:00` 定时增量扫描（回看 21 天）。三级分诊 `confirmed / rejected / needs_review`，每条都有理由可审计（覆盖审计页）。「绝对零遗漏」无法保证（受上游索引覆盖与预算限制），策略是**多源并集召回最大化 + 可审计**。追踪论文默认不自动进入精读队列，需在页面手动触发或在调度设置开启自动精读（与手动论文分开分类、共享统计与图谱）。OpenAlex 无 Key 时共享 $0.10/日 额度，可在设置填写 `api_key`（免费申请）或 `mailto`。
+
+### 集合仓库通道（AI 攻克开放难题）
+
+S1–S5 搜的是「**机构署名的论文**」。但 2026 年「AI 攻克开放难题」的成果大多**不是论文、也不挂 arXiv**，而是由三家实验室集中放在各自的 GitHub 仓库里——用论文追踪器去搜，得到的只是上万篇普通署名论文（Google 一家就一万多篇），对「AI 解了什么难题」这个问题基本是跑偏的。为此单独开了一条通道（追踪页「🎯 AI 攻克开放难题」标签），直接解析三个仓库的目录：
+
+| 仓库 | 内容 | 条目 |
+|---|---|---|
+| `openai/math` | `CONTENTS.md` 结果族目录 + 手稿 PDF + Lean 形式化目录 | 375 个结果族、730 份手稿（每族第 1 份记为主结果，其余 355 份为配套），日期取目录后缀 |
+| `anthropics/formal-math` | 4 个 Lean 4 项目，各含 README，eth / vp-vnp 另有 paper.pdf | zeta23、3sum-apsp（对人类论文的形式化）；eth、vp-vnp（Claude 发现的结果） |
+| `google-deepmind/alphaproof-nexus-results` | 71 个 Lean 证明文件 + 12 份自然语言证明 PDF | Erdős 问题 9、OEIS 38、Stacks Project 11、人机协作 13 |
+
+- **口径**：条目里的「已解决 / 突破」**全部是仓库自述**，PaperFlow 只做转述并标注验证状态（`有 Lean 形式化` / `未形式化`），不替数学共同体背书。贡献方式分三类：`AI 发现的结果`、`AI 对人类论文的形式化`、`人机协作`——**形式化 ≠ 定理是 AI 发现的**（例：zeta23 形式化的是人类论文 Alpöge–Furman 的定理「超过三分之二的 zeta 零点单且在临界线上」，不是黎曼猜想；Claude 自己发现的是 eth 与 vp-vnp 两项，仓库自述后者「尚未经人类数学家核查」）。
+- **成本**：目录解析走 tarball / `Contents` API，**不计入 GitHub 限额**；重扫三个仓库约 10 秒，ETag 协商命中 304 也不计限额。只有 OpenAI 手稿 PDF 在**首次精读时**才逐份下载（每份 1 次限额，之后缓存到 `data/hub-cache/`）。未认证限额 60 次/小时；在「调度设置」里填 `tracker.githubToken` 可提到 5000（Token 只发往 `api.github.com`，界面只回显 `******`）。
+- **精读**：集合仓库条目在页面手动触发或开启自动精读（默认关，见上）后进入精读。有 PDF 的以 PDF 为主、README / Lean 以附加节并入；只有 Lean 证明没有自然语言文本的条目（如 zeta23 仅 README、部分 APN 题）只能读到陈述与定理签名，**Lean 代码本身无法当论文精读**。精读的每个板块会带上「仓库声称…」的上下文。
+- **开关**：`tracker.schedule.hubs`（默认开）；`POST /api/tracker/hubs/scan` 立即重扫；`GET /api/tracker/hubs` 总览与列表。条目与论文 1:1 建档（`papers.import_type='hub'`，集合 `tracker-ai` / `ai-breakthrough`），重扫幂等、不覆盖手改状态。
+
+### 事件台账（先定位事件，再核查确认）
+
+集合仓库只覆盖「三家官方集中发布」的仓库。同一类事件还有别的发布形态：研究者个人网站（Alpöge × Claude 的黎曼猜想 Lean 代码挂在 `alpo.ge`，不在 anthropics 仓库里）、机构官网 + 独立仓库（OpenAI 的 Navier–Stokes、Yang–Mills）、数学家 / 物理学家借助模型写的 arXiv 预印本（Norin–Steiner × GPT-6 Astra、Aiger–Har-Peled–Žužić × Gemini 4 Carbon）、其他团队仓库（Google 的 Cogentic）。所以追踪页第一个标签「🧭 事件台账」以**事件**为单位：
+
+1. **初始台账**：启动时写入 13 个已核查事件（表 `tracker_events`，含主导方 / AI / 关键日期 / 核验状态 / 剩余缺口 / 一手来源），对应「御三家 + 外部研究者」的 12 个公开事件 + 1 条待确认线索。
+2. **自动定位**：每日扫描（`tracker.schedule.eventDiscovery`，默认开）用 arXiv API 检索「摘要同时提到 Lean / 形式化 / Mathlib 与具体模型，且模型名附近有发现 / 生成 / 证明类动词」的新论文，写入 `stage=candidate` 候选；也可在页面上「立即检索 arXiv」。**精度有限（实测约 20% 相关）**，候选只是线索。
+3. **核查确认**：每条可点「核查」——无论当前路由模式都生成一个联网检索任务（模型本身没有联网能力，任务由 Agent 在会话/定时任务运行时领取；也可直接「编辑」手工填写 status / gap / verification / sources），提交后自动写回并转为「已核查」。
+4. **关联**：每个事件有一个正则，自动在集合仓库条目（标题）和已精读论文（标题 + 摘要）里挂相关材料，点击即跳转精读；候选可一键导入论文库。
+
+验证状态只描述「核验到了哪一步」：`certified` 社区认证 · `lean` 有 Lean 核验 · `review` 专家审读中 · `preprint` 仅预印本 · `unverified` 未验证 · `retracted` 部分撤回。接口：`GET/POST /api/tracker/event-ledger`（注意 `/api/tracker/events` 是 SSE 流）、`PUT/DELETE /api/tracker/events/:id`、`POST /api/tracker/events/:id/verify`、`POST /api/tracker/events/scan`。
+
+**进展以天计，所以要主动复核**（例：黎曼猜想 11-20 发布 → 11-21 社区认证 → 11-26 出 7.6 万行精简版 → 11-28 MIT 全量复验通过）：
+- 每日扫描里，超过 48 小时没复核的事件会自动排队复核任务（`tracker.schedule.eventAutoVerify`，默认开；`eventVerifyAgeH` / `eventVerifyLimit` 可调），Agent 模式下等待 Agent 领取，提交后写回；页面上超过 48 小时未复核的事件「复核于 …」标黄。
+- WorkBuddy 里另有一条每日 09:40 的自动化「PaperFlow · AI 攻克难题事件台账每日核查」，由 Agent 联网检索每个事件的最新进展、发现清单外的新事件、处理 arXiv 候选并直接写回台账——这是真正带联网能力的主动核查，不依赖上面那条等待领取的任务。检索以英文为主、先定位一手来源；助手脚本 `scripts/exa-search.mjs`（`search "<query>" [n] [--text]` / `get <maxChars> <url…>`，密钥从 `D:/Code/search.md` 读取，不进仓库）。
+
+**「📈 进展追踪」标签页**：同一事件从发布到被接受要经过五道关（发布主张 → 机器核验 → 社区认证 / 专家评审 → 人类可读材料 → 同行评议 / 机构认定）。页面用时间轴（2026-08 → 今天，按事件一行、里程碑按类型着色）呈现所有事件走到了哪一步，点选一行看核验阶梯、里程碑（`tracker_events.milestones`）、来源和关联论文的精读状态，可一键精读未读材料。核实到的一手论文与可读材料导入到集合 `event-materials`，精读队列把它们与集合仓库条目同等对待。
+- 外部 Agent 并行精读：`PAPERFLOW_PAPERS=<id,…> node scripts/agent-bridge.mjs next` 只领取指定论文的任务（`POST /api/agent/next?papers=…`，GET 兼容保留），多个 Agent 各管一篇互不干扰。
+
+## 导出
+
+单篇：Markdown（`---` 分页）、JSON（完整 reading）、HTML（独立网页）、DOCX、PPTX（板块 → 页）；批量：BibTeX / CSV / JSON；全库备份 zip（`manifest.json` + `paperflow.sqlite` 一致快照 + 全部业务表 JSON + PDF/TeX 附件 + `RESTORE.md` / `restore.mjs`；凭据脱敏，独立进程打包）。
+
+## 脚本
+
+| 脚本 | 用途 |
+|---|---|
+| `scripts/smoke.mjs` | 端到端冒烟：导入 → 启动精读 → 等待 Agent |
+| `scripts/agent-bridge.mjs` | Agent 接管 CLI |
+| `scripts/export-check.mjs` | 导出自检（OOXML 良构、备份结构） |
+| `scripts/shots.mjs` | 无头 Edge (CDP) 逐页截图 + 控制台错误收集 |
+| `scripts/tex-check.mjs` | TeX 解析自检（摘要、数学符号、交叉引用） |
+| `scripts/peek.mjs` | 打印任意 API 响应结构 |
+
+## 架构
+
+```
+server/
+  db.mjs            SQLite 唯一事实源（21 张业务表 + FTS5）
+  http.mjs          路由 / multipart / SSE / fetch
+  ingest/           pdf.js · TeX · 导入去重
+  llm/              多协议 Provider · 档位推断 · 降级链 · Agent 任务
+  pipeline/         上下文编译器（预算 + 账本 + BM25）· 引擎（DAG/断点续跑/SSE）· 11 板块步骤
+  skills.mjs        技能解析 → 工作流拆解 · 内置提示词
+  tracker/          OpenAlex / arXiv / GitHub 发现源 · 分诊 · 同期交卷 · 调度 · 精读队列
+  export/           MD / JSON / HTML · 手写 OOXML（DOCX/PPTX）· BibTeX/CSV · 备份
+  api.mjs           全部 REST 路由
+web/                React 18 + React Flow + d3-force + marked + pdf.js
+```
+
+扩展点：新增发现源只需在 `tracker/sources.mjs` 增加 `scanXxx` 并在 `runScan` 注册；新增技能导入后自动拆解为步骤节点；新增协议在 `llm/providers.mjs` 的 `PROTOCOLS` 注册。
