@@ -13,7 +13,9 @@
     "start": "node --no-warnings server/index.mjs",
     "bridge": "node scripts/agent-bridge.mjs",
     "smoke": "node scripts/smoke.mjs",
-    "test": "node --test test/unit.test.mjs"
+    "test": "node --test test/unit.test.mjs test/routes.test.mjs",
+    "check:public": "node scripts/public-sync.mjs",
+    "sync:public": "node scripts/public-sync.mjs --sync"
   },
   "dependencies": {
     "@xyflow/react": "^12.0.0",

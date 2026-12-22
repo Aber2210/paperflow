@@ -18,7 +18,13 @@ import { exportPaper, bibtexOne, csvHead, csvLine, exportPapers } from './export
 
 const router = new Router();
 const H = (fn) => async (req, res, params, query) => {
-  try { const r = await fn(req, res, params, query); if (r === undefined || r?.__raw) return; json(res, r?.__status || 200, r); }
+  try {
+    const r = await fn(req, res, params, query);
+    if (r?.__raw) return;
+    // 既未流式响应也未返回值：此前直接 return 导致连接挂起（客户端只能等超时）；明确 500 暴露缺陷（R3-3）
+    if (r === undefined) { if (!res.headersSent) json(res, 500, { error: '接口未返回响应' }); return; }
+    json(res, r?.__status || 200, r);
+  }
   catch (e) { if (!res.headersSent) json(res, e.status || 500, { error: e.message, detail: e.errors || undefined }); else res.end(); }
 };
 const need = (cond, msg, status = 400) => { if (!cond) throw new HttpError(status, msg); };
@@ -146,7 +152,7 @@ router.get('/api/papers/export', H((req, res, params, query) => {
 // ---------- 分类 ----------
 router.get('/api/collections', H(() => q('SELECT c.* FROM collections c ORDER BY c.sort, c.created_at').map(c => ({ ...c, n: q1("SELECT COUNT(*) n FROM papers WHERE collections LIKE ?", `%"${c.id}"%`).n }))));
 router.post('/api/collections', H(async (req) => { const b = await parseRequest(req); need(b.name, '分类名称必填'); const id = uid('c_'); run('INSERT INTO collections(id,name,kind,color,icon,description,created_at) VALUES(?,?,?,?,?,?,?)', id, b.name, b.kind || 'manual', b.color || '#6366f1', b.icon || '📁', b.description || '', now()); return q1('SELECT * FROM collections WHERE id=?', id); }));
-router.put('/api/collections/:id', H(async (req, res, params) => { const b = await parseRequest(req); const cols = ['name', 'color', 'icon', 'description', 'sort']; const sets = [], vals = []; for (const k of cols) if (b[k] !== undefined) { sets.push(`${k}=?`); vals.push(b[k]); } if (sets.length) run(`UPDATE collections SET ${sets.join(',')} WHERE id=?`, ...vals, params.id); return q1('SELECT * FROM collections WHERE id=?', params.id); }));
+router.put('/api/collections/:id', H(async (req, res, params) => { const b = (await parseRequest(req)) || {}; need(q1('SELECT id FROM collections WHERE id=?', params.id), '分类不存在', 404); const cols = ['name', 'color', 'icon', 'description', 'sort']; const sets = [], vals = []; for (const k of cols) if (b[k] !== undefined) { sets.push(`${k}=?`); vals.push(b[k]); } if (sets.length) run(`UPDATE collections SET ${sets.join(',')} WHERE id=?`, ...vals, params.id); return q1('SELECT * FROM collections WHERE id=?', params.id); }));
 router.delete('/api/collections/:id', H((req, res, params) => { tx(() => { for (const p of q('SELECT id, collections FROM papers')) { const c = J(p.collections, []); if (c.includes(params.id)) run('UPDATE papers SET collections=?, updated_at=? WHERE id=?', S(c.filter(x => x !== params.id)), now(), p.id); } run('DELETE FROM collections WHERE id=?', params.id); }); return { ok: true }; }));
 
 // ---------- 导入 ----------
@@ -184,7 +190,7 @@ router.get('/api/runs/:id/export', H((req, res, params, query) => { const r = q1
 // ---------- Provider / 模型 ----------
 router.get('/api/providers', H(() => q('SELECT * FROM providers ORDER BY sort, created_at').map(p => ({ ...cleanProvider(p), models: q('SELECT * FROM models WHERE provider_id=? ORDER BY rowid', p.id).map(m => ({ ...m, effective_tier: m.tier === 'auto' || !m.tier ? inferTier(m.id, m.context_window) : m.tier })) }))));
 router.post('/api/providers', H(async (req) => { const b = await parseRequest(req); need(b.name && b.protocol, '名称与协议必填'); const id = uid('pv_'); run('INSERT INTO providers(id,name,protocol,base_url,api_key,enabled,extra,sort,created_at) VALUES(?,?,?,?,?,?,?,?,?)', id, b.name, b.protocol, b.base_url || '', b.api_key || '', b.enabled === false ? 0 : 1, S(b.extra || {}), +b.sort || 0, now()); return cleanProvider(q1('SELECT * FROM providers WHERE id=?', id)); }));
-router.put('/api/providers/:id', H(async (req, res, params) => { const b = await parseRequest(req); const cols = ['name', 'protocol', 'base_url', 'enabled', 'sort']; const sets = [], vals = []; for (const k of cols) if (b[k] !== undefined) { sets.push(`${k}=?`); vals.push(k === 'enabled' ? (b[k] ? 1 : 0) : b[k]); } if (b.api_key !== undefined) { sets.push('api_key=?'); vals.push(b.api_key); } if (b.extra !== undefined) { sets.push('extra=?'); vals.push(S(b.extra)); } if (sets.length) run(`UPDATE providers SET ${sets.join(',')} WHERE id=?`, ...vals, params.id); return cleanProvider(q1('SELECT * FROM providers WHERE id=?', params.id)); }));
+router.put('/api/providers/:id', H(async (req, res, params) => { const b = (await parseRequest(req)) || {}; const cur = q1('SELECT * FROM providers WHERE id=?', params.id); need(cur, 'provider 不存在', 404); const cols = ['name', 'protocol', 'base_url', 'enabled', 'sort']; const sets = [], vals = []; for (const k of cols) if (b[k] !== undefined) { sets.push(`${k}=?`); vals.push(k === 'enabled' ? (b[k] ? 1 : 0) : b[k]); } if (b.api_key !== undefined) { sets.push('api_key=?'); vals.push(b.api_key); } if (b.extra !== undefined) { sets.push('extra=?'); vals.push(S(b.extra)); } if (sets.length) run(`UPDATE providers SET ${sets.join(',')} WHERE id=?`, ...vals, params.id); return cleanProvider(q1('SELECT * FROM providers WHERE id=?', params.id)); }));
 router.delete('/api/providers/:id', H((req, res, params) => { run('DELETE FROM models WHERE provider_id=?', params.id); run('DELETE FROM providers WHERE id=?', params.id); return { ok: true }; }));
 router.post('/api/providers/:id/fetch-models', H(async (req, res, params) => { const p = q1('SELECT * FROM providers WHERE id=?', params.id); need(p, 'provider 不存在', 404); const list = await listModels(p); const auto = (await parseRequest(req)).auto !== false;
   // 上下文窗口/最大输出改用 provider 自报的值（绝大多数 OpenAI 兼容网关都在 /models 里给 context_length，
@@ -222,7 +228,7 @@ router.get('/api/usage', H(() => usagePayload()));
 
 // ---------- 提示词 / 技能 ----------
 router.get('/api/prompts', H(() => q('SELECT * FROM prompts ORDER BY key')));
-router.put('/api/prompts/:key', H(async (req, res, params) => { const b = await parseRequest(req); run('UPDATE prompts SET system=?, user=?, name=COALESCE(?,name), notes=COALESCE(?,notes), updated_at=? WHERE key=?', b.system ?? '', b.user ?? '', b.name, b.notes, now(), params.key); return q1('SELECT * FROM prompts WHERE key=?', params.key); }));
+router.put('/api/prompts/:key', H(async (req, res, params) => { const b = (await parseRequest(req)) || {}; need(q1('SELECT key FROM prompts WHERE key=?', params.key), '提示词不存在', 404); run('UPDATE prompts SET system=?, user=?, name=COALESCE(?,name), notes=COALESCE(?,notes), updated_at=? WHERE key=?', b.system ?? '', b.user ?? '', b.name, b.notes, now(), params.key); return q1('SELECT * FROM prompts WHERE key=?', params.key); }));
 router.get('/api/skills', H(() => q('SELECT id,name,slug,version,description,source,enabled,is_default,length(body) size,updated_at FROM skills ORDER BY is_default DESC, id')));
 router.post('/api/skills', H(async (req) => { const b = await parseRequest(req); need(b.body, '请提供技能 Markdown 内容'); const id = b.id || (b.name || 'skill').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || uid('skill-');
   // 内置技能不可被导入覆盖（此前 INSERT OR REPLACE 可顶掉 workbuddy-skill，台账 c175de）

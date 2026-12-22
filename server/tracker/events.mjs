@@ -42,8 +42,11 @@ const cleanSources = (arr) => (Array.isArray(arr) ? arr : []).map(s => {
 
 // ---------- 读写 ----------
 export function saveEvent(patch) {
-  const cur = patch.id ? q1('SELECT * FROM tracker_events WHERE id=?', patch.id) : null;
-  const id = cur?.id || (patch.id || 'ev_' + hash(patch.problem + '|' + (patch.date || '')));
+  patch = patch && typeof patch === 'object' ? patch : {};
+  // 先按确定 id 查既有事件再决定 INSERT/UPDATE：同一 problem/date 重复提交（如两次 POST /api/tracker/events）
+  // 此前因未带 patch.id 查不到旧行而重复 INSERT 撞 UNIQUE；按确定 id upsert 与 seedEvents/scan 的去重口径一致（R3-3）
+  const id = patch.id || 'ev_' + hash(patch.problem + '|' + (patch.date || ''));
+  const cur = q1('SELECT * FROM tracker_events WHERE id=?', id);
   const clean = {};
   for (const k of COLS) if (patch[k] !== undefined) clean[k] = k === 'sources' ? S(cleanSources(patch[k])) : (k === 'paper_ids' || k === 'milestones') ? S(patch[k] || []) : (k === 'sort' ? +patch[k] : patch[k]);
   if (!cur) { clean.id = id; clean.created_at = now(); clean.problem ||= '(未命名事件)'; if (clean.sort === undefined) clean.sort = 1000; }
@@ -129,7 +132,7 @@ export async function scanArxivAiMention({ since, until, cap = 40 } = {}) {
     saveEvent({ id: 'ev_c_' + hash(e.arxiv_id), stage: 'candidate', sort: 900, problem: e.title, date: (e.published || '').slice(0, 10), channel: 'arxiv',
       lead: (e.authors || []).slice(0, 6).join(', ') + ((e.authors || []).length > 6 ? ' 等' : ''), ai: null,
       sources: [{ label: `arXiv:${e.arxiv_id}`, url: `https://arxiv.org/abs/${e.arxiv_id}`, kind: 'primary' }],
-      payload: { arxiv_id: e.arxiv_id, abstract: e.abstract, authors: e.authors, categories: e.categories }, sort: 900 });
+      payload: { arxiv_id: e.arxiv_id, abstract: e.abstract, authors: e.authors, categories: e.categories } });
     fresh++;
   }
   const res = { at: now(), since, until, found: seen.size, candidates: out.length, fresh, errors };

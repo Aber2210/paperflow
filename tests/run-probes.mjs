@@ -19,6 +19,7 @@ const ORDER = [
   ['p-misc', 'misc.json'], ['p-network', 'network.json'],
   ['p-r2-claims', 'r2-claims.json'], ['p-r2-copy', 'r2-copy.json'], ['p-r2-graph-browser', 'r2-graph-browser.json'],
   ['p-r2-nfixes', 'r2-nfixes.json'], ['p-r2-offline', 'r2-offline.json'],
+  ['p-r3-routes', 'r3-routes.json'],
 ];
 
 function argList(name) {
@@ -58,8 +59,8 @@ for (const [name, jsonName] of list) {
   const stdout = r.stdout || '', stderr = r.stderr || '';
   const entry = { name, jsonName, exit: r.status, ms, pass: false, checks: 0, failures: [], error: null };
 
-  if (name.startsWith('p-r2-')) {
-    // R2 探针自身输出 pass 字段并返回退出码
+  if (name.startsWith('p-r2-') || name.startsWith('p-r3-')) {
+    // R2/R3 探针自身输出 pass 字段并返回退出码
     const jf = path.join(OUT, jsonName);
     let j = null; try { j = JSON.parse(fs.readFileSync(jf, 'utf8')); } catch { /* 输出缺失由下面报错 */ }
     const checks = j?.checks || {};
