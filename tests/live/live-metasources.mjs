@@ -42,14 +42,29 @@ try {
   } catch (e) { setCheck('pubmed_doi', false, { error: errText(e) }); }
 
   // ---------- 单源：Semantic Scholar（无 key 常 429，按「限流」如实记录不判失败） ----------
+  // S2 对未收录 DOI 会明确返回 404「Paper with id DOI:... not found」（源可达、查无此文），不算接入故障；
+  // 依次尝试候选 DOI（先 arXiv DOI，次 Nature DOI），其它错误才算失败。
   try {
-    const r = await meta.semanticByDoi(DOI);
-    setCheck('semscholar_doi', !!r?.title, { title: (r?.title || '').slice(0, 100), year: r?.year, citations: r?.citationCount ?? null });
-  } catch (e) {
-    const msg = errText(e);
-    const limited = /429|too many|rate.?limit|quota/i.test(msg);
-    setCheck('semscholar_doi', limited, { rate_limited: limited, error: msg });
-  }
+    const candidates = ['10.48550/arXiv.1706.03762', DOI];
+    const tried = [];
+    let ok = false;
+    for (const c of candidates) {
+      try {
+        const r = await meta.semanticByDoi(c);
+        const item = { doi: c, title: (r?.title || '').slice(0, 100), year: r?.year, citations: r?.citationCount ?? null };
+        tried.push(item);
+        if (item.title) { ok = true; break; }
+      } catch (e) {
+        const msg = errText(e);
+        const limited = /429|too many|rate.?limit|quota/i.test(msg);
+        const notFound = /HTTP 404\b/i.test(msg) && /not found/i.test(msg);
+        tried.push({ doi: c, rate_limited: limited, not_found: notFound, error: msg });
+        if (limited) { ok = true; break; }
+        if (!notFound) break;
+      }
+    }
+    setCheck('semscholar_doi', ok, { tried });
+  } catch (e) { setCheck('semscholar_doi', false, { error: errText(e) }); }
 
   // ---------- 单源：OpenReview（检索） ----------
   try {
