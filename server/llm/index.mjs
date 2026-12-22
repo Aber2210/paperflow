@@ -251,6 +251,13 @@ function limitLine(schema) {
   return `\n长度上限（按字符数计，超出硬上限将被拒收）：${parts.join('；')}\n若需压缩，先删方法与实现细节，务必保留结论本身及其可信度限定（如「作者声称」「仅预印本」「未形式化」）。`;
 }
 
+// 输出要求文本（Agent 任务包与模型模式 prompt 共用同一份 schema 口径）：
+// 模型模式此前漏传输出字段说明，模型返回的 JSON 缺 one_line/points/why → 校验全部拒收、速读 0 产出。
+export function outputSpec(schema) {
+  if (!schema || schema.type !== 'json') return '输出 Markdown 文本。';
+  return `仅输出一个 JSON 对象（不要代码块包裹、不要多余文字），字段说明：\n${JSON.stringify(schema.fields || {}, null, 0)}${schema.required?.length ? `\n必填字段：${schema.required.join(', ')}` : ''}${limitLine(schema)}`;
+}
+
 export function renderInstruction({ title, paperTitle, nodeKey, system, contextText, schema }) {
   return [
     `# [PaperFlow · Agent 任务] ${title}`,
@@ -261,7 +268,7 @@ export function renderInstruction({ title, paperTitle, nodeKey, system, contextT
     '## 系统指令', system, '',
     '## 输入材料', contextText, '',
     '## 输出要求',
-    schema && schema.type === 'json' ? `仅输出一个 JSON 对象（不要代码块包裹、不要多余文字），字段说明：\n${JSON.stringify(schema.fields || {}, null, 0)}${schema.required?.length ? `\n必填字段：${schema.required.join(', ')}` : ''}${limitLine(schema)}` : '输出 Markdown 文本。',
+    outputSpec(schema),
   ].join('\n');
 }
 

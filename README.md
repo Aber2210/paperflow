@@ -41,7 +41,8 @@ npm start            # 启动 http://127.0.0.1:3000（端口占用时自动递�
 
 - **默认路由**：配置了可用模型时，手动导入、追踪器论文、事件材料与每日速读默认由 provider 模型处理；仅当**无可用模型**、**Agent 会话租约有效**（定时任务 / Agent 正在运行）或显式开启 `tracker.agentOnly=true` 时才交给 Agent（速读/评审生成 `digest` / `judge:*` 任务，精读节点生成等待任务）。模型调用输出被截断/流式空内容（推理预算耗尽）时会自动放宽 `max_tokens` 重试一次。
 - **运行中切换通道**：`POST /api/runs/:id/route`（body `{route:'model'|'agent'}`，流水线每行「切模型 / 切 Agent」按钮）；对 `waiting_agent` 切回模型会把 pending 任务标 `handed_over` 并继续本节点与后续节点。
-- **每日积压治理**：调度器与 `POST /api/agent/cleanup`（body 可选 `{olderThanHours, all:true}`）清理超过 `agent.taskTtlHours`（默认 24h）未领取的 pending 任务（无运行 → `cancelled`，绑定运行 → `handed_over`），并回收没有存活执行器的孤儿 `waiting_agent` 运行（转模型或重新入队）；设置页 Agent 面板有「清理过期」按钮。每日速读 `pumpDigest` 在模型模式下直接逐篇调用低档模型写入 `briefs`，不再堆积 Agent 任务。
+- **每日采集即消化**：`runScan` 完成后立刻触发 `pumpDigest`（后台单飞锁防止 tick / 手动并发重入）。模型模式把字段要求随 prompt 一并下发，逐篇调用低档模型写入 `briefs`（`via='model'`），每日配额按「今日实际写入 briefs 条数」计（默认 `dailyDigestBudget=200`，0=不限），选材只取**已确认** tracker 论文与 `event-materials`（今日新增优先）；Agent 模式（无模型 / 租约有效 / 强制 Agent）生成 `digest` Agent 任务。切回模型时未领取的 `digest` 任务自动取消并由模型接手，不再积压队列；模型输出缺必填字段的论文冷却 10 分钟避免重复烧额度。追踪页「每日材料速读（briefs）」卡片展示已速读 / 今日已速读 / 今日新增待速读 / 待认领速读任务与上次速读结果。
+- **积压兜底**：调度器与 `POST /api/agent/cleanup`（body 可选 `{olderThanHours, all:true}`）清理超过 `agent.taskTtlHours`（默认 24h）未领取的 pending 任务（无运行 → `cancelled`，绑定运行 → `handed_over`），并回收没有存活执行器的孤儿 `waiting_agent` 运行（转模型或重新入队）；设置页 Agent 面板有「清理过期」按钮。
 
 每个 LLM 节点生成**自包含任务包**（系统指令 + 板块规范 + 按预算编译的材料 + 输出要求），运行进入 `waiting_agent` 并释放并发槽。三种桥接：
 
@@ -194,7 +195,7 @@ S1–S5 搜的是「**机构署名的论文**」。但 2026 年「AI 攻克开�
 
 - **本机单用户、无登录鉴权**：服务默认只监听 `127.0.0.1`（容器场景可用 `HOST` 覆盖，但 `docker-compose.yml` 只做回环端口映射），依赖 Host 白名单（防 DNS rebinding）、跨站 `Sec-Fetch-Site`/`Origin` 校验与 CSP；不要暴露到公网，也不要多人共用。
 - **备份是显式手动操作**：全库备份只在点击「下载全库备份」或请求 `GET /api/backup` 时生成（独立 worker 进程打包 + `paperflow.sqlite` 快照 + 凭据脱敏），系统不做定时备份；恢复按 zip 内 `RESTORE.md` / `restore.mjs` 执行。
-- **Agent 模式需外部领取**：未配置可用模型、开启 `tracker.agentOnly=true` 或 Agent 会话租约有效时，运行停在 `waiting_agent`，需由 `scripts/agent-bridge.mjs`、`POST /api/agent/next` 或界面提交结果推进；没有外部 Agent 时不会自动完成精读。可在流水线对单个运行手动切回模型通道，或调用 `POST /api/agent/cleanup` 清理过期待认领任务并回收孤儿等待运行。
+- **Agent 模式需外部领取**：未配置可用模型、开启 `tracker.agentOnly=true` 或 Agent 会话租约有效时，运行停在 `waiting_agent`，需由 `scripts/agent-bridge.mjs`、`POST /api/agent/next` 或界面提交结果推进；没有外部 Agent 时不会自动完成精读。可在流水线对单个运行手动切回模型通道，或调用 `POST /api/agent/cleanup` 清理过期待认领任务并回收孤儿等待运行。每日材料速读推荐保留可用模型：模型模式下采集完成即由 provider 直接写入 `briefs`，不产生待认领队列；Agent 模式下生成的 `digest` 任务需外部 Agent 领取，切回模型后会自动取消并由模型接手。
 - **PDF 仅解析文本层（无 OCR）**：扫描件、纯图片 PDF 没有可提取文本，无法精读；请先转成带文本层的 PDF，或提供 TeX / 文本来源。
 - **OpenAlex 匿名仅首页**：未填 API Key 时每个查询只能取第 1 页（游标翻页从第 2 页起返回 401「API key required for cursor paging」）；全量历史回填需在设置中填写免费 `tracker.openalexKey`，否则只覆盖首页并在覆盖审计页如实标注。
 - **硬件 GPU 渲染未实测**：关系图谱使用 Canvas 2D + DOM 节点，无头 / 虚拟显示环境走软件渲染与降级路径（帧耗时降级阈值）；硬件 GPU 下的性能数据尚未验证。

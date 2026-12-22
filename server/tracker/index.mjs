@@ -88,6 +88,7 @@ export async function runScan({ manual = false } = {}) {
   setSetting('tracker.lastScan', summary);
   computeBursts();
   emit('tracker', 'scan', summary); emit('tracker', 'state', trackerState());
+  kickDigest(); // 采集阶段结束立即消化当日新增论文/事件材料（后台单飞，不阻塞扫描返回）
   return summary;
 }
 
@@ -118,6 +119,7 @@ export async function runBackfill({ since } = {}) {
   } catch (e) { state.error = e.message; }
   finally { backfilling = false; state.running = false; state.finished = now(); setSetting('tracker.backfillState', state); }
   computeBursts(); emit('tracker', 'state', trackerState()); emit('tracker', 'backfill-done', state);
+  kickDigest();
   return state;
 }
 
@@ -275,6 +277,12 @@ export function onAgentTaskSubmitted(task, data) {
 }
 
 // ---------- 调度器 ----------
+// 后台触发一轮速读：单飞由 pumpDigest 内部保证；完成后刷新概览，有产出/错误时推送 SSE。
+function kickDigest() {
+  return pumpDigest()
+    .catch(e => { console.error('[tracker] digest', e.message); return null; })
+    .then(r => { invalidateOverview(); if (r && !r.skipped && (r.created || r.errors?.length)) { try { emit('tracker', 'digest', r); } catch {} } return r; });
+}
 let dueTimer = null;
 export function startScheduler() {
   clearInterval(dueTimer); dueTimer = setInterval(() => tick().catch(() => {}), 60000);
@@ -283,7 +291,7 @@ export function startScheduler() {
     try { fallbackStaleWaiting(); } catch {}
     try { cleanupPendingAgentTasks(); } catch {}
     try { recoverOrphanWaiting(); } catch {}
-    try { await pumpDigest(); } catch {}
+    kickDigest();
     try { syncMathUniverse(); } catch {}
     bootCatchUp();
   }, 15000);
@@ -302,7 +310,7 @@ async function tick() {
   // 清理超时未认领的 pending 任务（无主任务取消；绑定运行的交还并唤醒孤儿等待运行），再回收无执行器的孤儿等待运行（R5-3）
   try { cleanupPendingAgentTasks(); } catch (e) { console.error('[tracker] cleanup', e.message); }
   try { recoverOrphanWaiting(); } catch (e) { console.error('[tracker] recover', e.message); }
-  try { await pumpDigest(); } catch (e) { console.error('[tracker] digest', e.message); }
+  kickDigest(); // 不 await：速读一轮可能耗时数分钟，避免阻塞到点的每日扫描
   // MathUniverse 展示单源增量同步：内容无变化不写盘（R5-4；autoSync 关闭时跳过）
   try { syncMathUniverse(); } catch (e) { console.error('[tracker] mathuniverse', e.message); }
   if (!s.enabled) return;

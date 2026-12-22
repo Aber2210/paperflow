@@ -371,7 +371,7 @@ function Queue({ o, onGo }) {
         <Stat label="已精读" value={fmt.n(o.counts.read)} tone="ok" />
       </div>
       <div className="small muted mt">调度：{o.schedule?.enabled ? `每日 ${o.schedule.time} 扫描（回看 ${o.schedule.lookbackDays} 天）` : '关闭'} · 自动入队精读 <b>{o.schedule?.autoDeepRead === true ? `开启（并发 ${o.schedule.deepReadConcurrency}）` : '已关闭'}</b> · 当前路由 {o.mode === 'model' ? 'provider 模型' : 'Agent 接管'}</div>
-      <div className="err mt" style={{ background: 'var(--info-bg)', color: 'var(--info)' }}>口径：<b>默认路由</b>——配置了可用模型时，新收录论文与每日速读默认由外部 provider 处理；无模型、Agent 会话租约有效或设置 <code>tracker.agentOnly=true</code> 时由 Agent 接管（速读/评审生成 Agent 任务，精读在「精读」按钮触发后等待接管）。运行中可在流水线对该运行手动切换通道。自动入队精读默认关闭，需在「调度设置 → 自动深读与队列」打开；旧的过期待认领任务由调度器与「清理过期」回收。</div>
+      <div className="err mt" style={{ background: 'var(--info-bg)', color: 'var(--info)' }}>口径：<b>默认路由</b>——配置了可用模型时，新收录论文与每日速读默认由外部 provider 处理；无模型、Agent 会话租约有效或设置 <code>tracker.agentOnly=true</code> 时由 Agent 接管（速读/评审生成 Agent 任务，精读在「精读」按钮触发后等待接管）。运行中可在流水线对该运行手动切换通道。自动入队精读默认关闭，需在「调度设置 → 自动深读与队列」打开；每日材料速读在采集完成后立即触发，切回模型时未认领的 digest 任务自动取消并由模型接手。</div>
       <div className="row mt" style={{ gap: 24, flexWrap: 'wrap' }}>
         <div className="grid g2" style={{ flex: '1 1 320px' }}>
           <Stat label="集合仓库待精读" value={fmt.n(o.counts.queueHub)} sub="AI 攻克难题条目" tone={o.counts.queueHub ? 'warn' : undefined} />
@@ -383,11 +383,12 @@ function Queue({ o, onGo }) {
     <Card title="每日材料速读（briefs）">
       <div className="grid g4">
         <Stat label="已速读" value={fmt.n(D.briefed)} tone="ok" />
-        <Stat label="待处理速读任务" value={fmt.n(D.pending)} tone={D.pending ? 'warn' : undefined} sub="仅 Agent 模式生成，由 Agent 领取（agent-bridge next）" />
-        <Stat label="今日新建" value={fmt.n(D.today)} sub={`每日配额 ${D.dailyBudget}`} />
-        <Stat label="已完成任务" value={fmt.n(D.done)} />
+        <Stat label="今日已速读" value={fmt.n(D.today)} tone={D.today ? 'ok' : undefined} sub={`每日配额 ${D.dailyBudget || '不限'}`} />
+        <Stat label="今日新增待速读" value={fmt.n(D.remainingToday)} tone={D.remainingToday ? 'warn' : undefined} sub={D.running ? '速读进行中…' : '采集完成即消化'} />
+        <Stat label="待认领速读任务" value={fmt.n(D.pending)} tone={D.pending ? 'warn' : undefined} sub="仅 Agent 会话活跃时生成（agent-bridge next）" />
       </div>
-      <div className="small muted mt">每日更新的材料（event-materials、已确认 tracker 论文）写入 briefs 表（不走 18 节点精读管线）：模型模式下由 provider 逐篇生成速读；Agent 模式（无模型 / 租约有效 / 强制 Agent）生成 `digest` 任务等待 `node scripts/agent-bridge.mjs next` 领取。</div>
+      <div className="small muted mt">每日采集（runScan 完成）即触发消化当日新增论文与事件材料（已确认 tracker 论文 + event-materials），写入 briefs 表（不走 18 节点精读管线）：模型模式由 provider 逐篇生成速读、按今日实际写入计配额（0=不限）；Agent 模式（无模型 / 租约有效 / 强制 Agent）生成 `digest` 任务等待 `node scripts/agent-bridge.mjs next` 领取；切回模型时未认领的 digest 任务自动取消并由模型接手，不再堆积队列。</div>
+      {D.last && <div className="small muted mt">上次速读：{fmt.ago(D.last.at)} · {D.last.mode === 'model' ? '模型' : 'Agent'} · 产出 {fmt.n(D.last.created)}{D.last.errors?.length ? ` · 失败 ${D.last.errors.length}` : ''}</div>}
     </Card>
   </div>;
 }
@@ -396,7 +397,7 @@ function ScheduleForm({ s, onSave, onClose, hasToken }) {
   const [tok, setTok] = useState('');
   const set = (patch) => setF(o => ({ ...o, ...patch }));
   return <div className="grid" style={{ gap: 10 }}>
-    <div className="small muted">保存后立即生效。路由规则：有启用模型时默认由 provider 模型执行，仅当 Agent 会话租约有效（定时任务 / Agent 会话运行中）或无可用模型时切到 Agent；<b>跟踪器论文与每日速读默认由模型处理</b>（无模型 / 租约有效 / 开启强制 Agent 时走 Agent 任务），运行中可在流水线手动切换通道。</div>
+    <div className="small muted">保存后立即生效。路由规则：有启用模型时默认由 provider 模型执行，仅当 Agent 会话租约有效（定时任务 / Agent 会话运行中）或无可用模型时切到 Agent；<b>每日采集完成后立即消化当日新增论文与事件材料</b>（模型模式直接写 briefs；Agent 模式生成待认领任务，切回模型时自动取消未认领任务并由模型接手），运行中可在流水线手动切换通道。</div>
     <details className="setgrp" open>
       <summary>基本调度</summary>
       <div className="grid" style={{ gap: 10 }}>
@@ -418,11 +419,11 @@ function ScheduleForm({ s, onSave, onClose, hasToken }) {
           <Field label="每轮准入 maxPapersPerRound"><Input type="number" value={f.maxPapersPerRound ?? 4} onChange={e => set({ maxPapersPerRound: +e.target.value })} /></Field>
           <Field label="每日运行配额（0=不限）"><Input type="number" value={f.dailyRunBudget ?? 0} onChange={e => set({ dailyRunBudget: +e.target.value })} /></Field>
         </div>
-        <Toggle checked={f.autoDigest !== false} onChange={v => set({ autoDigest: v })} label="自动为每日材料生成速读（写入 briefs；模型模式由 provider 生成，Agent 模式生成 Agent 任务）" />
+        <Toggle checked={f.autoDigest !== false} onChange={v => set({ autoDigest: v })} label="自动消化每日采集的新材料与论文（runScan 完成即触发；模型模式写 briefs，Agent 模式生成待认领任务）" />
         <div className="grid g3">
           <Field label="每轮速读条数 digestPerRound"><Input type="number" value={f.digestPerRound ?? 8} onChange={e => set({ digestPerRound: +e.target.value })} /></Field>
           <Field label="速读待处理上限 maxDigestPending"><Input type="number" value={f.maxDigestPending ?? 24} onChange={e => set({ maxDigestPending: +e.target.value })} /></Field>
-          <Field label="每日速读配额 dailyDigestBudget"><Input type="number" value={f.dailyDigestBudget ?? 30} onChange={e => set({ dailyDigestBudget: +e.target.value })} /></Field>
+          <Field label="每日速读配额（0=不限） dailyDigestBudget"><Input type="number" value={f.dailyDigestBudget ?? 200} onChange={e => set({ dailyDigestBudget: +e.target.value })} /></Field>
         </div>
       </div>
     </details>

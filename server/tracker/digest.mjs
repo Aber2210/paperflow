@@ -1,9 +1,9 @@
 // 轻量速读（digest）：每日更新的 AI 进展材料（含论文）不走 18 节点精读管线，
-// 改为一条 agent 任务：只读题目 / 作者 / 摘要 / 元数据 → 返回结构化短评，存入 briefs 表。
+// 只读题目 / 作者 / 摘要 / 元数据 → 返回结构化短评，存入 briefs 表。
 // 动机：AI 进展材料每天新增数十篇，走管线每篇产生 18 个节点 + 数万字上下文 + 数百 KB 文档（docs 248MB），
 // 历史 1,246 次 tracker-auto 只完成 6 篇；速读每篇约 2~3k tokens 输入、<1KB 存储，可日更批量处理。
 import { q, q1, run, J, S, now, getSetting } from '../db.mjs';
-import { createAgentTask, llmCall, routeFor } from '../llm/index.mjs';
+import { createAgentTask, llmCall, routeFor, outputSpec } from '../llm/index.mjs';
 
 // 北京时间当日 00:00 对应的 UTC ISO 串（与 tracker/index.mjs 的 bjMidnightISO 同口径，配额按北京时间切日）
 export const bjDayStartISO = () => { const t = Date.now() + 8 * 3600e3; const m = t - (t % 864e5); return new Date(m - 8 * 3600e3).toISOString(); };
@@ -14,7 +14,7 @@ export const DIGEST_SYSTEM = [
   '1) 只陈述材料中有依据的内容，不编造实验、数字、结论、作者机构；',
   '2) 摘要未提及的信息不要猜测，在 caveats 中如实说明「仅凭摘要无法确认」；',
   '3) 语言简洁、客观、中文（专有名词可保留英文）；',
-  '4) 严格按输出要求返回一个 JSON 对象，不要代码块包裹、不要多余文字。',
+  '4) 严格按输入末尾「输出要求」返回一个 JSON 对象，不要代码块包裹、不要多余文字。',
 ].join('\n');
 
 export const DIGEST_SCHEMA = {
@@ -29,6 +29,12 @@ export const DIGEST_SCHEMA = {
   },
   limits: { one_line: { target: 80, max: 120 }, why: { target: 100, max: 160 } },
 };
+
+// 模型模式 system prompt：必须把输出字段要求（outputSpec）一并交给模型；
+// R5-3 曾漏传，模型返回自由格式 JSON 缺 one_line/points/why → 全部校验拒收 → 速读 0 产出且重复调用。
+export function digestSystem() {
+  return `${DIGEST_SYSTEM}\n\n## 输出要求\n${outputSpec(DIGEST_SCHEMA)}`;
+}
 
 // 纯函数：论文 → 速读任务输入（标题/作者/年份/来源/标识/摘要，摘要上限 6000 字符 ≈ 1800 tokens）
 export function digestContext(p) {
@@ -47,6 +53,18 @@ export function digestContext(p) {
   return head ? `${head}\n\n${tail}` : tail;
 }
 
+// 模型输出形状校验/归一化：缺一不可（one_line / 非空 points / why），caveats/tags 宽容默认空。
+export function normalizeBriefData(data) {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return null;
+  const one_line = String(data.one_line || '').trim();
+  const points = Array.isArray(data.points) ? data.points.map(x => String(x || '').trim()).filter(Boolean).slice(0, 5) : [];
+  const why = String(data.why || '').trim();
+  if (!one_line || !points.length || !why) return null;
+  const caveats = String(data.caveats || '').trim();
+  const tags = Array.isArray(data.tags) ? data.tags.map(x => String(x || '').trim()).filter(Boolean).slice(0, 5) : [];
+  return { one_line, points, why, caveats, tags };
+}
+
 export function saveBrief(paperId, data, reviewer = 'agent') {
   if (!paperId || !data) return false;
   const one_line = String(data.one_line || '').trim(); if (!one_line) return false;
@@ -54,56 +72,85 @@ export function saveBrief(paperId, data, reviewer = 'agent') {
   const why = String(data.why || '').trim();
   const caveats = String(data.caveats || '').trim();
   const tags = Array.isArray(data.tags) ? data.tags.map(String).slice(0, 8) : [];
+  const via = reviewer === 'model' ? 'model' : 'agent';
   const t = now();
   run(`INSERT INTO briefs(paper_id, one_line, points, why, caveats, tags, data, via, reviewer, created_at, updated_at)
        VALUES(?,?,?,?,?,?,?,?,?,?,?)
        ON CONFLICT(paper_id) DO UPDATE SET one_line=excluded.one_line, points=excluded.points, why=excluded.why, caveats=excluded.caveats, tags=excluded.tags, data=excluded.data, via=excluded.via, reviewer=excluded.reviewer, updated_at=excluded.updated_at`,
-    paperId, one_line, S(points), why, caveats, S(tags), S(data), 'agent', reviewer || 'agent', t, t);
+    paperId, one_line, S(points), why, caveats, S(tags), S(data), via, reviewer || 'agent', t, t);
   return true;
 }
 
-// 入队/生成速读任务（R5-3）：`routeFor('tracker') === 'model'` 时直接由低档模型生成并写入 briefs（不再积压 pending 任务）；
-// Agent 模式（无模型 / Agent 会话租约有效 / tracker.agentOnly=true）仍生成 `digest` Agent 任务等待接管。
-// 闸门（全部可在 tracker.schedule 里调）：
-//   autoDigest（默认开，显式 false 才关）、digestPerRound（每轮最多 8）、maxDigestPending（Agent 模式待处理上限 24）、dailyDigestBudget（每日 30）。
-// 选材优先级：今日新增 > 事件材料（event-materials）> 其余 tracker 论文；已精读（status=read）、已有 brief、已有待处理 digest 任务的跳过。
+// 单飞锁：LLM 调用单篇可能 10–50s，一回合 10 篇数分钟；此前 tick 每分钟重入同一批论文造成重复调用与额度浪费。
+let pumping = false, pumpingMode = null, lastDigest = null;
+const failUntil = new Map();
+const FAIL_COOLDOWN_MS = 10 * 60 * 1000;
+
+// 采集阶段（runScan/回填完成）与调度器 tick、手动 API 共用：同一时刻只跑一轮。
+// 选材：已确认 tracker 论文 + 事件材料（event-materials）中未精读、无 brief、无 pending digest 任务的；
+//       今日新增优先，其次事件材料，再按创建时间倒序（先消化每天新采集的内容，余量补历史）。
+// 配额：模型模式按「今日实际写入 briefs 的条数」计；Agent 模式按「今日新建 digest 任务数」计；0 = 不限（默认 200）。
+// 模型模式会取消无人领取的 pending digest 任务（当前无 Agent 会话）并由模型直接接手，不让队列堆积。
 export async function pumpDigest() {
   const s = getSetting('tracker.schedule', {});
   if (s.autoDigest === false) return { created: 0, reason: '已关闭自动速读' };
-  const mode = routeFor('tracker');
+  if (pumping) return { skipped: true, running: true, mode: pumpingMode, created: 0, reason: '速读进行中' };
+  pumping = true;
+  try { return await pumpDigestRun(s); }
+  finally { pumping = false; pumpingMode = null; }
+}
+
+async function pumpDigestRun(s) {
+  const mode = routeFor('tracker'); pumpingMode = mode;
   const perRound = Math.max(1, +(s.digestPerRound ?? 8) || 8);
   const capPending = Math.max(1, +(s.maxDigestPending ?? 24) || 24);
-  const dailyBudget = Math.max(0, +(s.dailyDigestBudget ?? 30) || 30);
+  const rawBudget = s.dailyDigestBudget;
+  const dailyBudget = rawBudget === undefined || rawBudget === null || rawBudget === '' ? 200 : (Number.isFinite(+rawBudget) ? Math.max(0, +rawBudget) : 200);
   const dayStart = bjDayStartISO();
-  const pending = q1("SELECT COUNT(*) c FROM agent_tasks WHERE node_key='digest' AND status='pending'").c;
-  // 模型模式：待处理 Agent 任务不再阻塞（旧任务由 cleanupPendingAgentTasks 清理），只受每日配额与本轮条数约束
-  let room = mode === 'model' ? perRound : Math.min(perRound, capPending - pending);
-  if (room <= 0) return { created: 0, mode, pending, capPending, reason: '速读任务待处理已达上限' };
-  if (dailyBudget > 0) {
-    const used = q1("SELECT COUNT(*) c FROM agent_tasks WHERE node_key='digest' AND created_at>=?", dayStart).c;
-    if (used >= dailyBudget) return { created: 0, mode, pending, used, dailyBudget, reason: '今日速读配额已满' };
-    room = Math.min(room, dailyBudget - used);
+
+  // 模型模式：Agent 未在会话（否则 routeFor 为 agent），遗留的 pending digest 任务不会有人领取——取消并由模型接手（不再占队列/阻塞论文）
+  let clearedPending = 0;
+  if (mode === 'model') {
+    clearedPending = q1("SELECT COUNT(*) c FROM agent_tasks WHERE node_key='digest' AND status='pending'").c;
+    if (clearedPending) run("UPDATE agent_tasks SET status='cancelled' WHERE node_key='digest' AND status='pending'");
   }
+  const pending = q1("SELECT COUNT(*) c FROM agent_tasks WHERE node_key='digest' AND status='pending'").c;
+  const used = mode === 'model'
+    ? q1("SELECT COUNT(*) c FROM briefs WHERE updated_at>=?", dayStart).c
+    : q1("SELECT COUNT(*) c FROM agent_tasks WHERE node_key='digest' AND created_at>=?", dayStart).c;
+
+  let room = mode === 'model' ? perRound : Math.min(perRound, capPending - pending);
+  const done = (out) => { lastDigest = { at: now(), ...out, errors: out.errors?.length ? out.errors.slice(0, 3) : undefined }; return out; };
+  if (room <= 0) return done({ created: 0, mode, pending, capPending, used, dailyBudget, ...(clearedPending ? { clearedPending } : {}), reason: '速读任务待处理已达上限' });
+  if (dailyBudget > 0 && used >= dailyBudget) return done({ created: 0, mode, pending, used, dailyBudget, ...(clearedPending ? { clearedPending } : {}), reason: '今日速读配额已满' });
+  if (dailyBudget > 0) room = Math.min(room, dailyBudget - used);
+
   const rows = q(`SELECT p.id, p.title, p.title_zh, p.authors, p.year, p.venue, p.lab, p.arxiv_id, p.doi, p.url, p.abstract
     FROM papers p
     WHERE p.status<>'read'
-      AND (p.source='tracker' OR p.collections LIKE '%"event-materials"%')
+      AND ((p.source='tracker' AND p.tracker_status='confirmed') OR p.collections LIKE '%"event-materials"%')
       AND NOT EXISTS (SELECT 1 FROM briefs b WHERE b.paper_id=p.id)
       AND NOT EXISTS (SELECT 1 FROM agent_tasks t WHERE t.paper_id=p.id AND t.node_key='digest' AND t.status='pending')
     ORDER BY (p.created_at>=?) DESC, (p.collections LIKE '%"event-materials"%') DESC, p.created_at DESC
     LIMIT ?`, dayStart, room);
+  if (!rows.length) return done({ created: 0, mode, pending, scanned: 0, used, dailyBudget, ...(clearedPending ? { clearedPending } : {}) });
+
   if (mode === 'model') {
     let created = 0; const errors = [];
     for (const p of rows) {
+      if ((failUntil.get(p.id) || 0) > Date.now()) continue;
+      let r;
       try {
-        const r = await llmCall({ nodeKey: 'digest', tier: 'low', system: DIGEST_SYSTEM, userTpl: '{{INPUT}}', items: [{ key: 'paper', title: '论文元数据与摘要', priority: 1, text: digestContext(p) }], maxTokens: 900, schema: DIGEST_SCHEMA });
-        const v = r.data || {}; const oneLine = String(v.one_line || '').trim();
-        if (!oneLine || !Array.isArray(v.points) || !String(v.why || '').trim()) { errors.push({ id: p.id, error: '速读结果缺必填字段' }); continue; }
-        if (saveBrief(p.id, v, 'model')) created++;
-      } catch (e) { errors.push({ id: p.id, error: String(e.message || e).slice(0, 160) }); break; } // 提供方失败（含预算熔断）停止本轮，避免连续失败
+        r = await llmCall({ nodeKey: 'digest', tier: 'low', system: digestSystem(), userTpl: '{{INPUT}}', items: [{ key: 'paper', title: '论文元数据与摘要', priority: 1, text: digestContext(p) }], maxTokens: 1600, schema: DIGEST_SCHEMA });
+      } catch (e) { errors.push({ id: p.id, error: String(e.message || e).slice(0, 160) }); break; } // 提供方失败（含预算熔断/RPM）停止本轮，避免连续失败
+      const v = normalizeBriefData(r.data);
+      if (!v) { failUntil.set(p.id, Date.now() + FAIL_COOLDOWN_MS); errors.push({ id: p.id, error: '速读结果缺必填字段 one_line/points/why' }); continue; }
+      try { if (saveBrief(p.id, v, 'model')) { created++; failUntil.delete(p.id); } }
+      catch (e) { errors.push({ id: p.id, error: String(e.message || e).slice(0, 160) }); break; }
     }
-    return { created, mode: 'model', scanned: rows.length, dailyBudget, ...(errors.length ? { errors } : {}) };
+    return done({ created, mode: 'model', scanned: rows.length, used: used + created, dailyBudget, ...(clearedPending ? { clearedPending } : {}), ...(errors.length ? { errors } : {}) });
   }
+
   let created = 0;
   for (const p of rows) {
     try {
@@ -111,17 +158,28 @@ export async function pumpDigest() {
       created++;
     } catch (e) { console.error('[digest]', e.message); }
   }
-  return { created, mode: 'agent', pending: pending + created, dailyBudget, scanned: rows.length };
+  return done({ created, mode: 'agent', pending: q1("SELECT COUNT(*) c FROM agent_tasks WHERE node_key='digest' AND status='pending'").c, scanned: rows.length, used: used + created, dailyBudget });
 }
 
 export function digestCounts() {
   const c = (sql, ...a) => q1(sql, ...a)?.c || 0;
   const s = getSetting('tracker.schedule', {});
+  const rawBudget = s.dailyDigestBudget;
+  const dailyBudget = rawBudget === undefined || rawBudget === null || rawBudget === '' ? 200 : (Number.isFinite(+rawBudget) ? Math.max(0, +rawBudget) : 200);
+  const dayStart = bjDayStartISO();
   return {
     briefed: c('SELECT COUNT(*) c FROM briefs'),
     pending: c("SELECT COUNT(*) c FROM agent_tasks WHERE node_key='digest' AND status='pending'"),
     done: c("SELECT COUNT(*) c FROM agent_tasks WHERE node_key='digest' AND status='done'"),
-    today: c("SELECT COUNT(*) c FROM agent_tasks WHERE node_key='digest' AND created_at>=?", bjDayStartISO()),
-    dailyBudget: +(s.dailyDigestBudget ?? 30) || 0,
+    today: c('SELECT COUNT(*) c FROM briefs WHERE updated_at>=?', dayStart),
+    remainingToday: c(`SELECT COUNT(*) c FROM papers p
+      WHERE p.status<>'read'
+        AND ((p.source='tracker' AND p.tracker_status='confirmed') OR p.collections LIKE '%"event-materials"%')
+        AND p.created_at>=?
+        AND NOT EXISTS (SELECT 1 FROM briefs b WHERE b.paper_id=p.id)
+        AND NOT EXISTS (SELECT 1 FROM agent_tasks t WHERE t.paper_id=p.id AND t.node_key='digest' AND t.status='pending')`, dayStart),
+    dailyBudget,
+    running: pumping,
+    last: lastDigest,
   };
 }

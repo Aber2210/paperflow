@@ -39,6 +39,8 @@ export function fakeResult({ nodeKey = '', schema = null, mode = 'ok' } = {}) {
     out = { tags: ['fake', '链路验证'], field: 'cs', subfield: '测试', keywords: ['fake'], methods: ['fake'], one_line: '假模型输出，仅用于验证链路', importance: 3, related_titles: [], lab: null };
   } else if (n.startsWith('judge:')) {
     out = { is_lab_paper: true, lab: 'openai', confidence: 0.9, field: 'math', subfield: '测试', breakthrough_level: 2, is_solved: false, is_major_progress: true, summary_zh: '假数据', reason: '假数据' };
+  } else if (n === 'digest') {
+    out = { one_line: '假模型速读：验证每日速读链路', points: ['要点一：假数据', '要点二：假数据', '要点三：假数据'], why: '假数据，仅用于验证速读链路', caveats: '仅测试', tags: ['fake', 'digest'] };
   } else if (n.startsWith('event:')) {
     out = { verification: 'unverified', channel: 'personal', notes: '假数据', sources: [] };
   } else {

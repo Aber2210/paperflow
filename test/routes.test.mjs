@@ -16,6 +16,7 @@ import { normalizePricing, priceFor, costOf, budgetCheck } from '../server/llm/p
 import { llmCall, budgetStatus, pricingNow, routeFor, clearAgentPresence } from '../server/llm/index.mjs';
 import { setRunRoute, recoverOrphanWaiting, cleanupPendingAgentTasks } from '../server/pipeline/engine.mjs';
 import { syncMathUniverse, injectIntoMainHtml, buildAiProgress } from '../server/mathuniverse.mjs';
+import { pumpDigest, digestCounts, digestSystem } from '../server/tracker/digest.mjs';
 import { risOne, zoteroJson, exportPaper } from '../server/export/index.mjs';
 import { Readable } from 'node:stream';
 
@@ -417,4 +418,74 @@ test('routes: MathUniverse 单源同步（DB → main.html db-data + materials�
   const sy = await call('POST', '/api/mathuniverse/sync', { force: true });
   assert.equal(sy.status, 200); assert.equal(sy.json.ok, true); assert.equal(sy.json.pages, 1);
   setSetting('mathuniverse.dir', '');
+});
+
+test('routes: 采集阶段速读（模型提示含输出约束、真实落 briefs、单飞并发去重、配额按实际产出、取消遗留 pending；Agent 任务含输出要求）（R6-1）', async () => {
+  const nowIso = new Date().toISOString();
+  const oldSched = getSetting('tracker.schedule', {});
+  const addPaper = (id, src, ts, col) => run("INSERT INTO papers(id,source,kind,title,status,collections,abstract,tracker_status,tags,sources,meta,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+    id, src, 'paper', 'Digest probe ' + id, 'new', col, 'Probe abstract for ' + id, ts, '[]', '["probe"]', '{}', nowIso, nowIso);
+  clearAgentPresence(); setSetting('tracker.agentOnly', false); setSetting('llm.fake', true);
+  run("INSERT INTO providers(id,name,protocol,base_url,api_key,enabled,extra,sort,created_at) VALUES(?,?,?,?,?,?,?,?,?)", 'pv_dg', 'dg', 'openai', 'http://127.0.0.1:1/v1', '', 1, '{}', 0, nowIso);
+  run("INSERT INTO models(provider_id,id,label,tier,enabled,context_window,max_output) VALUES(?,?,?,?,?,?,?)", 'pv_dg', 'm-dg', 'm-dg', 'low', 1, 128000, 6000);
+  setSetting('tracker.schedule', { autoDigest: true, digestPerRound: 10, dailyDigestBudget: 200, maxDigestPending: 24 });
+  try {
+    assert.equal(routeFor('tracker'), 'model');
+    const sys = digestSystem();
+    assert.ok(sys.includes('## 输出要求') && sys.includes('one_line') && sys.includes('points') && sys.includes('why'), '模型模式 prompt 必须携带输出字段约束');
+    assert.ok(sys.includes('必填字段：one_line, points, why'));
+    // 今日新增：已确认 tracker、事件材料、needs_review（不应速读）、带遗留 pending digest 任务（模型接手）
+    addPaper('p_dg1', 'tracker', 'confirmed', '["inbox"]');
+    addPaper('p_dg2', 'tracker', 'needs_review', '["inbox"]');
+    addPaper('p_dg3', 'manual', null, '["inbox","event-materials"]');
+    addPaper('p_dg4', 'tracker', 'confirmed', '["inbox"]');
+    run("INSERT INTO agent_tasks(id,paper_id,node_key,title,instruction,status,est_tokens,created_at) VALUES(?,?,?,?,?,?,?,?)", 'at_dg_pending', 'p_dg4', 'digest', 'old', 'old', 'pending', 10, nowIso);
+    const [r1, r2] = await Promise.all([pumpDigest(), pumpDigest()]);
+    const okRun = r1.skipped ? r2 : r1; const skipRun = r1.skipped ? r1 : r2;
+    assert.equal(okRun.mode, 'model');
+    assert.equal(okRun.created, 3, '应速读 3 篇（排除 needs_review，并取消遗留 pending 后接手）');
+    assert.equal(okRun.clearedPending, 1);
+    assert.equal(skipRun.skipped, true, '并发第二路应被单飞锁跳过');
+    assert.equal(q1("SELECT status FROM agent_tasks WHERE id='at_dg_pending'").status, 'cancelled');
+    assert.equal(q1("SELECT COUNT(*) c FROM agent_tasks WHERE node_key='digest' AND status='pending'").c, 0, '模型模式不留下待认领 digest 任务');
+    for (const id of ['p_dg1', 'p_dg3', 'p_dg4']) {
+      const b = q1('SELECT via, reviewer, one_line, points FROM briefs WHERE paper_id=?', id);
+      assert.ok(b, '应写入 brief：' + id);
+      assert.equal(b.via, 'model'); assert.equal(b.reviewer, 'model');
+      assert.ok(b.one_line.includes('假模型') && JSON.parse(b.points).length >= 3);
+    }
+    assert.equal(q1('SELECT COUNT(*) c FROM briefs WHERE paper_id=?', 'p_dg2').c, 0, 'needs_review 不自动速读');
+    const dc = digestCounts();
+    assert.ok(dc.today >= 3 && dc.briefed >= 3 && dc.remainingToday === 0 && dc.running === false);
+    assert.equal(dc.last?.created, 3);
+    const r3 = await pumpDigest();
+    assert.equal(r3.created, 0); assert.equal(r3.scanned, 0);
+    // 配额按「今日实际写入 briefs」计（含既有今日 brief）：当前 used=4（3 篇 + 既有 p_r5_mat）
+    setSetting('tracker.schedule', { autoDigest: true, digestPerRound: 10, dailyDigestBudget: 3, maxDigestPending: 24 });
+    addPaper('p_dg5', 'tracker', 'confirmed', '["inbox"]');
+    const r4 = await pumpDigest();
+    assert.equal(r4.created, 0); assert.match(String(r4.reason), /今日速读配额已满/);
+    setSetting('tracker.schedule', { autoDigest: true, digestPerRound: 10, dailyDigestBudget: 5, maxDigestPending: 24 });
+    const r5 = await pumpDigest();
+    assert.equal(r5.created, 1, '配额有余量时应消化 p_dg5');
+    // Agent 模式（无可用模型）：生成含输出要求的 digest 任务
+    run("UPDATE models SET enabled=0 WHERE provider_id='pv_dg'");
+    assert.equal(routeFor('tracker'), 'agent');
+    addPaper('p_dg6', 'tracker', 'confirmed', '["inbox"]');
+    setSetting('tracker.schedule', { autoDigest: true, digestPerRound: 10, dailyDigestBudget: 200, maxDigestPending: 24 });
+    const r6 = await pumpDigest();
+    assert.equal(r6.mode, 'agent'); assert.ok(r6.created >= 1);
+    const tk = q1("SELECT instruction, instruction LIKE '%输出要求%' AS hasreq, instruction LIKE '%one_line%' AS hasone FROM agent_tasks WHERE node_key='digest' AND status='pending' AND paper_id='p_dg6'");
+    assert.ok(tk && tk.hasreq && tk.hasone, 'Agent 任务指令应含输出字段要求');
+    setSetting('tracker.schedule', { autoDigest: false });
+    const off = await pumpDigest();
+    assert.equal(off.reason, '已关闭自动速读');
+  } finally {
+    clearAgentPresence(); setSetting('tracker.agentOnly', false); setSetting('llm.fake', false);
+    setSetting('tracker.schedule', oldSched && Object.keys(oldSched).length ? oldSched : { enabled: false });
+    run("DELETE FROM briefs WHERE paper_id LIKE 'p_dg%'");
+    run("DELETE FROM agent_tasks WHERE paper_id LIKE 'p_dg%' OR id='at_dg_pending'");
+    run("DELETE FROM papers WHERE id LIKE 'p_dg%'");
+    run("DELETE FROM models WHERE provider_id='pv_dg'"); run("DELETE FROM providers WHERE id='pv_dg'");
+  }
 });

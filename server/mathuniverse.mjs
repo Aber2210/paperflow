@@ -215,7 +215,7 @@ export function materialPageHtml(p, brief, evNames) {
   const b = brief;
   const briefHtml = b ? `
   <section class="card brief">
-    <h2>速读（Agent）</h2>
+    <h2>速读（${b.reviewer === 'model' ? '模型' : 'Agent'}）</h2>
     <p class="lead">${esc(b.one_line)}</p>
     ${b.points?.length ? `<ul>${b.points.map(x => `<li>${esc(x)}</li>`).join('')}</ul>` : ''}
     ${b.why ? `<p><b>为什么值得关注：</b>${esc(b.why)}</p>` : ''}
