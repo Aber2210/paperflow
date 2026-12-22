@@ -29,7 +29,7 @@ export default function Dashboard() {
       <Stat label="精读进行中" value={fmt.n(P.reading)} sub={`活动运行 ${runs.data?.active ?? 0}`} tone="info" onClick={() => nav('/library?status=reading')} />
       <Stat label="Agent 待处理任务" value={fmt.n(s.agent.pending)} sub={`已完成 ${s.agent.done} · 等待中运行 ${s.agent.waitingRuns}`} tone={s.agent.pending ? 'warn' : undefined} onClick={() => nav('/settings?tab=agent')} />
       <Stat label="工作流运行" value={fmt.n(s.runs.total)} sub={s.runs.byStatus.map(x => `${x.k} ${x.n}`).join(' · ') || '—'} tone={s.runs.byStatus.some(x => x.k === 'failed') ? 'err' : undefined} onClick={() => nav('/library')} />
-      <Stat label={router.mode === 'model' ? 'LLM 调用 / tokens' : 'Agent 接管模式'} value={router.mode === 'model' ? fmt.k(s.llm.calls) : 'Agent'} sub={router.mode === 'model' ? `入 ${fmt.k(s.llm.tokensIn)} · 出 ${fmt.k(s.llm.tokensOut)}` : `高档 ${router.high} · 低档 ${router.low} 个模型`} tone={router.mode === 'model' ? 'accent' : 'warn'} onClick={() => nav('/settings?tab=models')} />
+      <Stat label={router.mode === 'model' ? 'LLM 调用 / tokens' : 'Agent 接管模式'} value={router.mode === 'model' ? fmt.k(s.llm.calls) : 'Agent'} sub={router.mode === 'model' ? `入 ${fmt.k(s.llm.tokensIn)} · 出 ${fmt.k(s.llm.tokensOut)}${s.llm.cost > 0 ? ` · 费用 $${(+s.llm.cost).toFixed(4)}` : ''}` : `高档 ${router.high} · 低档 ${router.low} 个模型`} tone={router.mode === 'model' ? 'accent' : 'warn'} onClick={() => nav('/settings?tab=models')} />
     </div>
 
     <div className="grid g23 mt">
@@ -48,6 +48,10 @@ export default function Dashboard() {
           <KVChain title="低档链（映射/评审/关系）" list={models.data?.chainLow} />
           <div className="muted small">已启用 {router.enabledProviders}/{router.providers} 个 Provider · {router.models.length} 个模型（高 {router.high} / 中 {router.medium} / 低 {router.low}）。按模型窗口自动编译上下文，失败沿链降级。</div>
           {usage.data?.byModel?.length > 0 && <BarRows data={usage.data.byModel.map(x => ({ k: x.model, n: x.calls }))} title="调用次数" />}
+          {usage.data?.budget && (usage.data.calls?.cost > 0 || usage.data.budget.dailyLimitUsd > 0 || usage.data.budget.monthlyLimitUsd > 0) && <div className="small">
+            累计费用 <b>${(+(usage.data.calls?.cost || 0)).toFixed(4)}</b> · 今日 ${(usage.data.budget.dailyCostUsd || 0).toFixed(4)}{usage.data.budget.dailyLimitUsd > 0 ? ` / 上限 $${usage.data.budget.dailyLimitUsd}` : ''} · 本月 ${(usage.data.budget.monthlyCostUsd || 0).toFixed(4)}{usage.data.budget.monthlyLimitUsd > 0 ? ` / 上限 $${usage.data.budget.monthlyLimitUsd}` : ''}
+            {usage.data.budget.blocked && <span className="chip sm fail" style={{ marginLeft: 6 }}>预算熔断：{usage.data.budget.reason}</span>}
+          </div>}
         </div> : <div className="grid" style={{ gap: 10 }}>
           <div><Chip status="waiting_agent" /></div>
           <div className="small muted">未配置模型：所有 LLM 节点生成自包含任务包，由 Agent 通过 UI / CLI / HTTP 三种桥接之一接管；等待期间释放并发槽。</div>
@@ -76,6 +80,23 @@ export default function Dashboard() {
         <div className="small muted">创新性</div><BarRows data={Object.entries(s.scores.innovation).map(([k, n]) => ({ k, n }))} color="var(--accent)" max={5} />
         <div className="small muted mt">可复刻性</div><BarRows data={Object.entries(s.scores.reproducibility).map(([k, n]) => ({ k, n }))} color="var(--ok)" max={5} />
         <div className="small muted mt">重要性</div><BarRows data={Object.entries(s.scores.importance).map(([k, n]) => ({ k: '★'.repeat(+k) || k, n }))} color="var(--warn)" max={5} />
+      </Card>
+    </div>
+
+    <div className="grid g23 mt">
+      <Card title="成本与预算" extra={<Btn sm ghost onClick={() => nav('/settings?tab=cost')}>配置</Btn>}>
+        {usage.data?.budget ? <>
+          <div className="grid g4" style={{ gap: 8 }}>
+            <Stat label="累计费用" value={`$${(+(usage.data.calls?.cost || 0)).toFixed(4)}`} sub={`${fmt.n(usage.data.calls?.c || 0)} 次调用`} tone="accent" />
+            <Stat label="今日费用" value={`$${(usage.data.budget.dailyCostUsd || 0).toFixed(4)}`} sub={usage.data.budget.dailyLimitUsd > 0 ? `上限 $${usage.data.budget.dailyLimitUsd}` : '未设上限'} tone={usage.data.budget.blocked ? 'err' : undefined} />
+            <Stat label="本月费用" value={`$${(usage.data.budget.monthlyCostUsd || 0).toFixed(4)}`} sub={usage.data.budget.monthlyLimitUsd > 0 ? `上限 $${usage.data.budget.monthlyLimitUsd}` : '未设上限'} tone={usage.data.budget.blocked ? 'err' : undefined} />
+            <Stat label="熔断状态" value={usage.data.budget.blocked ? '已熔断' : '正常'} sub={usage.data.budget.blocked ? usage.data.budget.reason : '未达日/月上限'} tone={usage.data.budget.blocked ? 'err' : 'ok'} />
+          </div>
+          {usage.data.budget.blocked && <div className="small mt" style={{ color: 'var(--err)' }}>模型调用已被拒绝，直至调高上限或设为 0 关闭（设置 → 成本预算）。</div>}
+        </> : <Empty icon="📊">暂无用量数据</Empty>}
+      </Card>
+      <Card title="近 14 日用量">
+        {usage.data?.byDay?.length ? <div className="log">{usage.data.byDay.map((x, i) => <div key={i} className="log-i"><span className="log-t">{x.d}</span><span>{x.calls} 次 · {fmt.k(x.tokens)} tokens · ${(+(x.cost || 0)).toFixed(4)}</span></div>)}</div> : <Empty icon="📊">暂无调用记录</Empty>}
       </Card>
     </div>
 

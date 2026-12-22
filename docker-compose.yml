@@ -1,0 +1,24 @@
+# PaperFlow 本地容器编排（R4-5）
+# 用法：docker compose up -d --build  →  http://127.0.0.1:3000
+# 数据持久化到 ./data（与源码运行共用同一 data/ 目录格式；首次挂载为空时会初始化）。
+services:
+  paperflow:
+    build: .
+    image: paperflow:local
+    container_name: paperflow
+    ports:
+      - "127.0.0.1:3000:3000"
+    environment:
+      HOST: 0.0.0.0
+      PORT: 3000
+      PAPERFLOW_DATA: /data
+      PAPERFLOW_TMP: /tmp/paperflow
+    volumes:
+      - ./data:/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3

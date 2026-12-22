@@ -1,0 +1,16 @@
+node_modules
+data
+_tpir
+.audit
+docs
+test
+.git
+.github
+tests
+web/src
+dist-desktop
+*.log
+*.sqlite
+*.sqlite-*
+.DS_Store
+Thumbs.db

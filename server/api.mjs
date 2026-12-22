@@ -7,14 +7,16 @@ import { Router, json, parseRequest, sendFile, sseInit, emit, HttpError } from '
 import { q, q1, run, J, S, now, uid, getSetting, setSetting, rowToPaper, PAPER_COLS, DATA_DIR, tx } from './db.mjs';
 import { importLink, importUpload, getPaper, updatePaper, deletePaper } from './ingest/import.mjs';
 import { startRun, runSummary, runSummaries, cancelRun, retryRun, skipNode, activeRunsLite, activeRunCount } from './pipeline/engine.mjs';
-import { routerState, inferTier, chainFor, activeModels, submitAgentTask, claimNextAgentTask, LEASE_MS, touchAgentPresence, agentPresence, clearAgentPresence } from './llm/index.mjs';
+import { routerState, inferTier, chainFor, activeModels, submitAgentTask, claimNextAgentTask, LEASE_MS, touchAgentPresence, agentPresence, clearAgentPresence, budgetStatus, pricingNow } from './llm/index.mjs';
 import { listModels, PROTOCOLS, baseOf, chat } from './llm/providers.mjs';
 import { workflowFor, parseBlocks } from './skills.mjs';
 import * as tracker from './tracker/index.mjs';
 import { verifyCandidate, labs } from './tracker/sources.mjs';
 import * as hub from './tracker/hub.mjs';
 import * as events from './tracker/events.mjs';
-import { exportPaper, bibtexOne, csvHead, csvLine, exportPapers } from './export/index.mjs';
+import { exportPaper, bibtexOne, csvHead, csvLine, exportPapers, risOne, zoteroJson } from './export/index.mjs';
+import * as search from './search.mjs';
+import { lookupMetadata } from './tracker/metasources.mjs';
 
 const router = new Router();
 const H = (fn) => async (req, res, params, query) => {
@@ -40,7 +42,7 @@ router.get('/api/bootstrap', H(() => ({
   router: routerState(), collections: q('SELECT * FROM collections ORDER BY sort, created_at'), skills: q('SELECT id,name,slug,version,description,source,enabled,is_default,length(body) size,updated_at FROM skills ORDER BY is_default DESC, id'),
   prompts: q('SELECT * FROM prompts ORDER BY key'), protocols: PROTOCOLS, settings: publicSettings(), labs: labs(), activeRuns: activeRunsLite(24), activeCount: activeRunCount(),
 })));
-const PUBLIC = ['profile.research', 'profile.name', 'agent.budgetTokens', 'agent.maxWaitingRuns', 'pipeline.shortCircuitTokens', 'pipeline.qaCritic', 'pipeline.maxFiguresPerCall', 'tracker.labs', 'tracker.fields', 'tracker.fieldFilter', 'tracker.openalexKey', 'tracker.mailto', 'tracker.schedule', 'tracker.userResearchFields', 'tracker.githubToken', 'tracker.normalConcurrency', 'llm.fake', 'llm.progressRoute'];
+const PUBLIC = ['profile.research', 'profile.name', 'agent.budgetTokens', 'agent.maxWaitingRuns', 'pipeline.shortCircuitTokens', 'pipeline.qaCritic', 'pipeline.maxFiguresPerCall', 'tracker.labs', 'tracker.fields', 'tracker.fieldFilter', 'tracker.openalexKey', 'tracker.mailto', 'tracker.schedule', 'tracker.userResearchFields', 'tracker.githubToken', 'tracker.normalConcurrency', 'llm.fake', 'llm.progressRoute', 'llm.pricing', 'llm.dailyBudgetUsd', 'llm.monthlyBudgetUsd'];
 // 密钥类设置：只回显「是否已配置」（******），保存时传回占位符不会覆盖真实值。
 // openalexKey 此前是明文回传，与 githubToken 的策略不一致（台账 S-05）。
 const SECRETS = new Set(['tracker.githubToken', 'tracker.openalexKey']);
@@ -143,6 +145,15 @@ router.get('/api/papers/export', H((req, res, params, query) => {
   const { W, p, order } = paperFilter(query);
   if (fmt === 'json') return exportPapers(W, p, order, { withReading: true });
   const rows = exportPapers(W, p, order);
+  if (fmt === 'ris') {
+    res.writeHead(200, { 'Content-Type': 'application/x-research-info-systems; charset=utf-8', 'Content-Disposition': "attachment; filename*=UTF-8''paperflow.ris" });
+    for (const x of rows) res.write(risOne(x));
+    res.end(); return { __raw: true };
+  }
+  if (fmt === 'zotero') {
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Content-Disposition': "attachment; filename*=UTF-8''paperflow-zotero.json" });
+    res.end(JSON.stringify(zoteroJson(rows), null, 2)); return { __raw: true };
+  }
   res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Content-Disposition': `attachment; filename*=UTF-8''paperflow-${fmt}.${fmt === 'bibtex' ? 'bib' : 'csv'}` });
   if (fmt === 'bibtex') { rows.forEach((x, i) => res.write((i ? '\n\n' : '') + bibtexOne(x))); res.write('\n'); }
   else { res.write(csvHead()); for (const x of rows) res.write(csvLine(x)); }
@@ -217,14 +228,57 @@ router.delete('/api/models', H(async (req, res, params, query) => { const b = { 
 // 3.9 万行（8.5MB）原来被扫 4 遍（COUNT/SUM×2、byModel、byDay、recent）≈ 250ms，仪表盘每 15s 轮询。
 // 现在：byModel / byDay 走覆盖索引 idx_llm_calls_agg / idx_llm_calls_day，总量由 byModel 结果求和（不再全表 SUM）；8s 内多标签页共享。
 const usagePayload = memo(8000, () => {
-  const byModel = q('SELECT provider, model, tier, COUNT(*) calls, SUM(tokens_in) tokens_in, SUM(tokens_out) tokens_out, SUM(ok) ok, AVG(ms) avg_ms FROM llm_calls GROUP BY provider, model ORDER BY calls DESC');
-  const calls = { c: 0, i: 0, o: 0, ok: 0 };
-  for (const r of byModel) { calls.c += r.calls; calls.i += r.tokens_in || 0; calls.o += r.tokens_out || 0; calls.ok += r.ok || 0; }
-  const byDay = q("SELECT substr(ts,1,10) d, COUNT(*) calls, SUM(tokens_in+tokens_out) tokens FROM llm_calls GROUP BY d ORDER BY d DESC LIMIT 14");
+  const byModel = q('SELECT provider, model, tier, COUNT(*) calls, SUM(tokens_in) tokens_in, SUM(tokens_out) tokens_out, SUM(ok) ok, AVG(ms) avg_ms, COALESCE(SUM(cost),0) cost FROM llm_calls GROUP BY provider, model ORDER BY calls DESC');
+  const calls = { c: 0, i: 0, o: 0, ok: 0, cost: 0 };
+  for (const r of byModel) { calls.c += r.calls; calls.i += r.tokens_in || 0; calls.o += r.tokens_out || 0; calls.ok += r.ok || 0; calls.cost += r.cost || 0; }
+  calls.cost = +calls.cost.toFixed(6);
+  const byDay = q("SELECT substr(ts,1,10) d, COUNT(*) calls, SUM(tokens_in+tokens_out) tokens, COALESCE(SUM(cost),0) cost FROM llm_calls GROUP BY d ORDER BY d DESC LIMIT 14");
   const recent = q('SELECT * FROM llm_calls ORDER BY id DESC LIMIT 30');
-  return { calls, byModel, byDay, recent };
+  return { calls, byModel, byDay, recent, budget: budgetStatus(), pricing: pricingNow() };
 });
 router.get('/api/usage', H(() => usagePayload()));
+
+// ---------- 混合检索 / RAG 问答（R4-1） ----------
+router.get('/api/search', H((req, res, params, query) => search.hybridSearch(query.q, {
+  limit: query.limit, mode: query.mode, source: query.source, lab: query.lab, field: query.field, status: query.status, collection: query.collection,
+})));
+router.post('/api/rag/ask', H(async (req) => {
+  const b = (await parseRequest(req)) || {};
+  const question = String(b.question || b.q || '').trim();
+  need(question, '请提供问题');
+  return search.ragAsk(question, { topK: b.topK, useLlm: b.useLlm !== false });
+}));
+router.post('/api/search/reindex', H(() => ({ ok: true, changed: search.syncVectors(), ...search.searchStats() })));
+
+// ---------- 多源元数据（R4-2）：Crossref / Semantic Scholar / PubMed / DBLP / OpenReview ----------
+router.get('/api/metadata/lookup', H(async (req, res, params, query) => {
+  const sources = query.sources ? String(query.sources).split(',').map(s => s.trim()).filter(Boolean) : undefined;
+  return lookupMetadata({ doi: query.doi, q: query.q, sources, limit: Math.max(1, Math.min(10, +query.limit || 3)) });
+}));
+// 单篇补全：只用检索到的元数据填补空白字段，不覆盖用户已填写的内容
+router.post('/api/papers/:id/enrich', H(async (req, res, params) => {
+  const p = getPaper(params.id); need(p, '论文不存在', 404);
+  const b = (await parseRequest(req)) || {};
+  const sources = Array.isArray(b.sources) ? b.sources : undefined;
+  const found = await lookupMetadata({ doi: p.doi, q: p.title, sources, limit: 3 });
+  const pick = found.results.find(r => !b.source || r.source === b.source) || null;
+  if (!pick) {
+    if (found.errors.length) throw new HttpError(502, '元数据源均查询失败：' + found.errors.map(e => `${e.source}: ${e.error}`).join('；'));
+    throw new HttpError(404, '未找到匹配的元数据');
+  }
+  const patch = {}; const filled = [];
+  const blank = (v) => v == null || String(v).trim() === '';
+  if (blank(p.title) && pick.title) { patch.title = pick.title; filled.push('title'); }
+  if (blank(p.abstract) && pick.abstract) { patch.abstract = pick.abstract; filled.push('abstract'); }
+  if (blank(p.venue) && pick.venue) { patch.venue = pick.venue; filled.push('venue'); }
+  if (blank(p.doi) && pick.doi) { patch.doi = pick.doi; filled.push('doi'); }
+  if (blank(p.year) && pick.year) { patch.year = pick.year; filled.push('year'); }
+  if (blank(p.published_date) && pick.year) { patch.published_date = `${pick.year}-01-01`; filled.push('published_date'); }
+  if (pick.authors?.length && (!p.authors?.length || blank(p.authors[0]))) { patch.authors = pick.authors; filled.push('authors'); }
+  if (blank(p.arxiv_id) && pick.arxiv_id) { patch.arxiv_id = pick.arxiv_id; filled.push('arxiv_id'); }
+  if (filled.length) updatePaper(p.id, patch);
+  return { ok: true, source: pick.source, sourceLabel: pick.sourceLabel, filled, metadata: pick, errors: found.errors, paper: getPaper(p.id) };
+}));
 
 // ---------- 提示词 / 技能 ----------
 router.get('/api/prompts', H(() => q('SELECT * FROM prompts ORDER BY key')));
@@ -408,7 +462,7 @@ const statsPayload = memo(5000, () => {
     // 原写法 `(SELECT COUNT(*) ... LIKE ?) n` 绑定的是 '%""%'（恒为 0 或全表扫描），随后又被 map 里的真实计数覆盖 —— 白扫一遍
     collections: by('SELECT id, name, kind FROM collections ORDER BY sort').map(x => ({ ...x, n: c('SELECT COUNT(*) c FROM papers WHERE collections LIKE ?', `%"${x.id}"%`) })),
     agent: { pending: c("SELECT COUNT(*) c FROM agent_tasks WHERE status='pending'"), done: c("SELECT COUNT(*) c FROM agent_tasks WHERE status='done'"), waitingRuns: c("SELECT COUNT(*) c FROM runs WHERE status='waiting_agent'") },
-    llm: (() => { const rows = by('SELECT provider, model, COUNT(*) calls, SUM(tokens_in) ti, SUM(tokens_out) to_, SUM(tokens_in+tokens_out) tokens FROM llm_calls GROUP BY provider, model ORDER BY calls DESC'); const t = { calls: 0, tokensIn: 0, tokensOut: 0 }; for (const r of rows) { t.calls += r.calls; t.tokensIn += r.ti || 0; t.tokensOut += r.to_ || 0; } return { ...t, byModel: rows.slice(0, 12).map(r => ({ provider: r.provider, model: r.model, calls: r.calls, tokens: r.tokens })) }; })(),
+    llm: (() => { const rows = by('SELECT provider, model, COUNT(*) calls, SUM(tokens_in) ti, SUM(tokens_out) to_, SUM(tokens_in+tokens_out) tokens, COALESCE(SUM(cost),0) cost FROM llm_calls GROUP BY provider, model ORDER BY calls DESC'); const t = { calls: 0, tokensIn: 0, tokensOut: 0, cost: 0 }; for (const r of rows) { t.calls += r.calls; t.tokensIn += r.ti || 0; t.tokensOut += r.to_ || 0; t.cost += r.cost || 0; } t.cost = +t.cost.toFixed(6); return { ...t, byModel: rows.slice(0, 12).map(r => ({ provider: r.provider, model: r.model, calls: r.calls, tokens: r.tokens, cost: +r.cost.toFixed(6) })) }; })(),
     tracker: { counts: t.counts, byLab: t.byLab, byField: t.byField, byDay: t.byDay, bursts: t.bursts.slice(0, 4), mode: t.mode, scanning: t.scanning, backfilled: !!t.backfilled, lastScanAt: t.lastScanAt, sources: t.sources },
     activity: q("SELECT e.ts, e.type, e.data, r.paper_id, p.title FROM events e JOIN runs r ON r.id=e.run_id JOIN papers p ON p.id=r.paper_id WHERE e.type IN ('log','agent','error') ORDER BY e.id DESC LIMIT 14").map(e => ({ ...e, data: J(e.data, {}) })),
     storage: { dbMB: +((fs.existsSync(dbPath) ? fs.statSync(dbPath).size : 0) / 1048576).toFixed(2), pdfsMB, docs: c('SELECT COUNT(*) c FROM docs') },

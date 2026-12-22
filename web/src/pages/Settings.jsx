@@ -4,7 +4,7 @@ import { usePoll, get, post, put, del, fmt, dl, copy, downloadText } from '../ap
 import { useApp } from '../app.jsx';
 import { Card, Btn, Input, Select, Textarea, Modal, Field, Toggle, Tabs, Empty, Err, KV, TierChip, Spin, Chip } from '../ui.jsx';
 
-const TABS = [['models', '模型路由'], ['prompts', '提示词'], ['skills', '技能'], ['profile', '研究背景'], ['pipeline', '流水线'], ['tracker', '追踪源'], ['agent', 'Agent 接管'], ['data', '数据与备份']];
+const TABS = [['models', '模型路由'], ['prompts', '提示词'], ['skills', '技能'], ['profile', '研究背景'], ['pipeline', '流水线'], ['cost', '成本预算'], ['tracker', '追踪源'], ['agent', 'Agent 接管'], ['data', '数据与备份']];
 
 export default function Settings({ tab: initial }) {
   const [tab, setTab] = useState(initial && TABS.some(t => t[0] === initial) ? initial : 'models');
@@ -17,6 +17,7 @@ export default function Settings({ tab: initial }) {
     {tab === 'skills' && <Skills />}
     {tab === 'profile' && <Profile />}
     {tab === 'pipeline' && <Pipeline />}
+    {tab === 'cost' && <Cost />}
     {tab === 'tracker' && <TrackerCfg />}
     {tab === 'agent' && <AgentPanel />}
     {tab === 'data' && <Data />}
@@ -172,6 +173,53 @@ function Pipeline() {
   </div></Card><Card title="编译策略"><div className="small" style={{ lineHeight: 1.8 }}>上下文编译器按优先级（元数据/摘要=1，主相关章节=2，次相关=3，参考文献=4）装入，软上限截断，剩余预算二次扩展被截断项；每项写入账本（tokens / of / truncated / dropped），可在运行页节点详情查看。令牌估算：CJK ×1.1 + 其他字符 /3.4。</div></Card></div>;
 }
 
+const PRICING_TPL = '{\n  "default": { "in": 0, "out": 0 },\n  "provider/model": { "in": 0, "out": 0 }\n}';
+function Cost() {
+  const { boot, refreshBoot, toast } = useApp(); const s = boot.settings || {};
+  const raw = s['llm.pricing'];
+  const initial = typeof raw === 'string' ? raw : raw ? JSON.stringify(raw, null, 2) : PRICING_TPL;
+  const [d, setD] = useState({});
+  useEffect(() => setD({ price: initial, daily: s['llm.dailyBudgetUsd'] ?? 0, monthly: s['llm.monthlyBudgetUsd'] ?? 0 }), [boot]); // eslint-disable-line react-hooks/exhaustive-deps
+  const usage = usePoll('/api/usage', 15000);
+  const u = usage.data; const b = u?.budget;
+  const save = async () => {
+    let parsed = null;
+    if (d.price && d.price.trim()) { try { parsed = JSON.parse(d.price); } catch { toast('价格表不是合法 JSON'); return; } }
+    await put('/api/settings', { 'llm.pricing': parsed, 'llm.dailyBudgetUsd': +d.daily || 0, 'llm.monthlyBudgetUsd': +d.monthly || 0 });
+    refreshBoot(); toast('已保存');
+  };
+  return <div className="grid g23"><div className="grid" style={{ gap: 16 }}>
+    <Card title="成本预算与熔断">
+      <div className="grid" style={{ gap: 12 }}>
+        <Field label="模型价格表（USD / 1M tokens，JSON）" hint='键可用 "provider/model" 或 "model"，未匹配走 default；0 表示不计价'>
+          <Textarea rows={8} value={d.price ?? ''} onChange={e => setD({ ...d, price: e.target.value })} spellCheck={false} />
+        </Field>
+        <Field label="每日预算上限（USD）" hint="当日累计费用达到上限后，发起任何模型调用前直接拒绝；0 表示不限">
+          <Input type="number" min="0" step="0.01" value={d.daily ?? ''} onChange={e => setD({ ...d, daily: e.target.value })} />
+        </Field>
+        <Field label="每月预算上限（USD）" hint="自然月累计；0 表示不限">
+          <Input type="number" min="0" step="0.01" value={d.monthly ?? ''} onChange={e => setD({ ...d, monthly: e.target.value })} />
+        </Field>
+        <div className="row right"><Btn primary onClick={save}>保存</Btn></div>
+      </div>
+    </Card>
+    <Card title="说明"><div className="small" style={{ lineHeight: 1.8 }}>每次成功的 LLM 调用按当时价格表把费用记入 <span className="mono">llm_calls.cost</span>；调用前检查今日/本月累计费用是否已达上限，达到即抛「预算熔断」（流水线按链路失败转 Agent）。价格表覆盖填入 <span className="mono">provider/model</span> 精确键、<span className="mono">model</span> 通用键与 <span className="mono">default</span> 兜底。成本数据同时展示在仪表盘「成本与预算」卡片。</div></Card>
+  </div><div className="grid" style={{ gap: 16 }}>
+    <Card title="当前用量" extra={<Btn sm ghost onClick={() => usage.refresh()}>刷新</Btn>}>
+      {u ? <>
+        <KV items={[['累计调用', fmt.n(u.calls?.c)], ['累计费用', '$' + (+(u.calls?.cost || 0)).toFixed(4)], ['今日费用', `$${(b?.dailyCostUsd ?? 0).toFixed(4)}${b?.dailyLimitUsd > 0 ? ' / 上限 $' + b.dailyLimitUsd : '（未设上限）'}`], ['本月费用', `$${(b?.monthlyCostUsd ?? 0).toFixed(4)}${b?.monthlyLimitUsd > 0 ? ' / 上限 $' + b.monthlyLimitUsd : '（未设上限）'}`]]} />
+        {b?.blocked ? <Err msg={'预算已用尽：' + b.reason + '（模型调用将被拒绝，调高上限或设为 0 后恢复）'} /> : <div className="small muted mt">预算检查通过：未达日/月上限（模型调用前检查）。</div>}
+      </> : <Spin />}
+    </Card>
+    <Card title="按模型用量">
+      {u?.byModel?.length ? <div className="log">{u.byModel.map((x, i) => <div key={i} className="log-i"><span className="log-t">{x.calls} 次</span><span>{x.provider}/{x.model} · 入 {fmt.k(x.tokens_in)} / 出 {fmt.k(x.tokens_out)} · ${(+(x.cost || 0)).toFixed(4)}</span></div>)}</div> : <Empty icon="📊">暂无调用记录</Empty>}
+    </Card>
+    <Card title="近 14 日用量">
+      {u?.byDay?.length ? <div className="log">{u.byDay.map((x, i) => <div key={i} className="log-i"><span className="log-t">{x.d}</span><span>{x.calls} 次 · {fmt.k(x.tokens)} tokens · ${(+(x.cost || 0)).toFixed(4)}</span></div>)}</div> : <Empty icon="📊">暂无调用记录</Empty>}
+    </Card>
+  </div></div>;
+}
+
 function TrackerCfg() {
   const { boot, refreshBoot, toast } = useApp(); const labs = boot.labs || []; const s = boot.settings || {}; const [l, setL] = useState(labs); const [o, setO] = useState({ key: s['tracker.openalexKey'] || '', mailto: s['tracker.mailto'] || '', ff: s['tracker.fieldFilter'] });
   useEffect(() => { setL(labs); setO({ key: s['tracker.openalexKey'] || '', mailto: s['tracker.mailto'] || '', ff: s['tracker.fieldFilter'] }); }, [labs.length, s['tracker.openalexKey']]);
@@ -214,6 +262,6 @@ function Data() {
   return <div className="grid g2">
     <Card title="存储"><KV items={[['数据库', `${s?.storage?.dbMB ?? '—'} MB`], ['已解析文档', s?.storage?.docs], ['论文 PDF', s?.papers?.withPdf], ['运行', s?.runs?.total], ['LLM 调用', s?.llm?.calls]]} /></Card>
     <Card title="备份与恢复"><div className="small" style={{ lineHeight: 1.7 }}>备份 zip 含 <code>paperflow.sqlite</code> 快照（凭据已清空）、全部业务表 JSON（凭据已脱敏）、PDF/TeX 附件、<code>RESTORE.md</code> 与 <code>restore.mjs</code>；解压到 data/ 目录、按需运行 <code>node restore.mjs</code> 后重启即可恢复，凭据需重新填写。</div><div className="row mt"><Btn primary onClick={() => dl('/api/backup')}>下载全库备份</Btn></div></Card>
-    <Card title="批量导出"><div className="small muted" style={{ marginBottom: 8 }}>导出全部论文（最多 2000 篇，按导入时间倒序；不按筛选）</div><div className="row"><Btn onClick={() => dl('/api/papers/export?format=bibtex')}>BibTeX</Btn><Btn onClick={() => dl('/api/papers/export?format=csv')}>CSV</Btn><Btn onClick={() => dl('/api/papers/export?format=json')}>JSON</Btn></div></Card>
+    <Card title="批量导出"><div className="small muted" style={{ marginBottom: 8 }}>导出全部论文（最多 2000 篇，按导入时间倒序；不按筛选）</div><div className="row"><Btn onClick={() => dl('/api/papers/export?format=bibtex')}>BibTeX</Btn><Btn onClick={() => dl('/api/papers/export?format=ris')}>RIS</Btn><Btn onClick={() => dl('/api/papers/export?format=zotero')}>Zotero</Btn><Btn onClick={() => dl('/api/papers/export?format=csv')}>CSV</Btn><Btn onClick={() => dl('/api/papers/export?format=json')}>JSON</Btn></div></Card>
   </div>;
 }

@@ -23,7 +23,7 @@ export const validators = {
     const c = j.completeness || {}, a = j.attachments || {};
     T.eq('no_missing_in_zip', c.missing_in_zip, []);
     T.ok('in_zip_required', c.in_zip_required && Object.values(c.in_zip_required).every(Boolean));
-    T.ok('tables_included', (c.manifest_tables || []).length === 21 && arrEq(c.manifest_tables, c.db_business_tables));
+    T.ok('tables_included', (c.manifest_tables || []).length === 22 && arrEq(c.manifest_tables, c.db_business_tables));
     T.eq('row_counts_equal', c.row_counts_equal_for_present, true);
     T.ok('manifest_files_2', (a.manifest_files || []).length === 2 && a.manifest_files.some(f => f.kind === 'pdf_path' && /^pdfs\/.+\.pdf$/.test(f.path)) && a.manifest_files.some(f => f.kind === 'tex_path' && /^pdfs\/.+\.src$/.test(f.path)));
     T.ok('manifest_restore_text', typeof a.manifest_restore === 'string' && a.manifest_restore.includes('凭据已脱敏'));
@@ -39,7 +39,7 @@ export const validators = {
   'p-core.mjs'(j, T) {
     T.eq('no_error', j.error, undefined);
     T.eq('health_ok', j.health?.ok, true);
-    T.ok('21_business_tables', Array.isArray(j.tables_business) && j.tables_business.length === 21 && !j.tables_business.some(n => n.startsWith('papers_fts')));
+    T.ok('22_business_tables', Array.isArray(j.tables_business) && j.tables_business.length === 22 && !j.tables_business.some(n => n.startsWith('papers_fts')));
     T.ok('settings_default', j.settings && j.settings['tracker.labs'] && j.settings['agent.budgetTokens'] === 60000 && j.settings['pipeline.shortCircuitTokens'] === 28000);
     T.eq('event_ledger_count', j.event_ledger_count, 13);
     T.eq('post_event_ledger', j.post_event_ledger, 200);
@@ -47,7 +47,7 @@ export const validators = {
     T.ok('provider_key_hidden', j.provider?.has_key === true && !('api_key' in (j.provider || {})));
     T.eq('settings_masked_github', j.settings_masked?.['tracker.githubToken'], '******');
     T.eq('settings_masked_openalex', j.settings_masked?.['tracker.openalexKey'], '******');
-    const zipOk = (j.zip_manifest_tables || []).length === 21 && j.zip_manifest_restore?.includes('凭据已脱敏')
+    const zipOk = (j.zip_manifest_tables || []).length === 22 && j.zip_manifest_restore?.includes('凭据已脱敏')
       && arrEq(j.zip_provider_apikey_plain, ['__REDACTED__'])
       && (j.zip_settings_secret_rows || []).length === 2
       && j.zip_settings_secret_rows.every(x => x.endsWith('=__REDACTED__'))
@@ -188,7 +188,7 @@ export const validators = {
   },
   'p-g5.mjs'(j, T) {
     const s = j.static || {};
-    for (const k of ['paper_reads_skill_mode_top', 'settings_label_input', 'tracker_copy_default_off', 'graph_default_burst', 'dashboard_burst_fields', 'library_badges', 'readme_21_tables', 'readme_autodeepread_off', 'pkg_engines_start', 'backup_copy_updated']) T.eq('static_' + k, s[k], true);
+    for (const k of ['paper_reads_skill_mode_top', 'settings_label_input', 'tracker_copy_default_off', 'graph_default_burst', 'dashboard_burst_fields', 'library_badges', 'readme_22_tables', 'readme_autodeepread_off', 'pkg_engines_start', 'backup_copy_updated']) T.eq('static_' + k, s[k], true);
     T.eq('defaults_autodeepread_false', j.defaults?.settings_autoDeepRead, false);
     T.eq('overview_autodeepread_false', j.defaults?.overview_autoDeepRead, false);
     T.eq('start_up', j.no_warnings_start?.up, true);

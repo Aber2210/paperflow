@@ -55,6 +55,7 @@ const EXPECT_200 = [
   '/api/agent/tasks', '/api/agent/presence', '/api/agent/export', '/api/graph',
   '/api/tracker/overview', '/api/tracker/items', '/api/tracker/event-ledger',
   '/api/tracker/hubs', '/api/tracker/repos', '/api/tracker/audit',
+  '/api/search', '/api/search?q=probe',
 ];
 // SSE 长连接路由：只验证响应头（200 + text/event-stream）后立即取消响应体
 const SSE = [
@@ -161,7 +162,7 @@ try {
   const unknown = await req('GET', '/api/__no_such_route__');
 
   out.checks = {
-    route_count_82: decls.length === 82,
+    route_count_87: decls.length === 87,
     skip_list_valid: skipInvalid.length === 0,
     all_routes_accounted: called + SKIP.size === decls.length,
     no_route_miss: routeMiss.length === 0,

@@ -211,7 +211,7 @@ db.close();
       sdb.close();
       const tbls = manifest.tables || [];
       const mism = tbls.filter(t => jsonCounts[t] !== manifest.table_counts?.[t]);
-      const ok = r.status === 200 && manifest.version === 2 && tbls.length === 21 && mism.length === 0
+      const ok = r.status === 200 && manifest.version === 2 && tbls.length === 22 && mism.length === 0
         && snapPapers === manifest.table_counts?.papers && jsonCounts.papers === snapPapers
         && snapSettings <= manifest.table_counts?.settings
         && manifest.table_counts?.papers > baseline && finalized > manifest.table_counts?.papers;

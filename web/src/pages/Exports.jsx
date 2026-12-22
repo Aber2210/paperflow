@@ -4,8 +4,8 @@ import { useFetch, dl, qs } from '../api.js';
 import { nav } from '../app.jsx';
 import { Card, Btn, Input, Select, Empty, Markdown } from '../ui.jsx';
 
-const SINGLE = [['md', 'Markdown', '11 板块 + 核心卡片 + QA，可脱离系统阅读'], ['json', 'JSON', '完整结构：板块 data、图表、引用边、账本'], ['html', 'HTML', '自带样式的独立网页，可直接分享'], ['docx', 'Word', '标题/列表/表格映射为 Word 样式，适合二次编辑'], ['pptx', 'PowerPoint', '板块 → 页，--- 分页，要点列表 → 项目符号']];
-const BULK = [['bibtex', 'BibTeX', '.bib'], ['csv', 'CSV 表格', '.csv'], ['json', 'JSON', '.json']];
+const SINGLE = [['md', 'Markdown', '11 板块 + 核心卡片 + QA，可脱离系统阅读'], ['json', 'JSON', '完整结构：板块 data、图表、引用边、账本'], ['html', 'HTML', '自带样式的独立网页，可直接分享'], ['docx', 'Word', '标题/列表/表格映射为 Word 样式，适合二次编辑'], ['pptx', 'PowerPoint', '板块 → 页，--- 分页，要点列表 → 项目符号'], ['ris', 'RIS', 'EndNote / Zotero / NoteExpress 通用引文格式']];
+const BULK = [['bibtex', 'BibTeX', '.bib'], ['ris', 'RIS 引文', '.ris'], ['zotero', 'Zotero (CSL-JSON)', '.json'], ['csv', 'CSV 表格', '.csv'], ['json', 'JSON', '.json']];
 
 export default function Exports() {
   const [f, setF] = useState({ source: '', status: 'read', field: '', q: '' });
@@ -23,7 +23,7 @@ export default function Exports() {
     </div>
     <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
       <Card title="单篇格式">{SINGLE.map(([k, l, d]) => <div key={k} style={{ padding: '6px 0', borderBottom: '1px solid var(--line2)' }}><b>{l}</b> <span className="mono muted small">.{k}</span><div className="small muted">{d}</div></div>)}</Card>
-      <Card title="批量导出（按当前筛选，不含状态限制）">{BULK.map(([k, l]) => <div key={k} className="row" style={{ marginBottom: 6 }}><Btn onClick={() => dl(bulkUrl(k))}>{l}</Btn><span className="muted small">{k === 'bibtex' ? '引文条目，含 arXiv/DOI' : k === 'csv' ? '元数据 + 标签 + 评分 + 一句话' : '含完整 reading'}</span></div>)}</Card>
+      <Card title="批量导出（按当前筛选，不含状态限制）">{BULK.map(([k, l]) => <div key={k} className="row" style={{ marginBottom: 6 }}><Btn onClick={() => dl(bulkUrl(k))}>{l}</Btn><span className="muted small">{({ bibtex: '引文条目，含 arXiv/DOI', ris: '通用引文格式（EndNote/Zotero）', zotero: 'CSL-JSON，可直接导入 Zotero', csv: '元数据 + 标签 + 评分 + 一句话', json: '含完整 reading' })[k]}</span></div>)}</Card>
       <Card title="全库备份"><div className="small" style={{ lineHeight: 1.7 }}>备份 zip 含 <code>paperflow.sqlite</code> 快照（凭据已清空）、全部业务表 JSON（凭据已脱敏）、PDF/TeX 附件与 <code>RESTORE.md</code> / <code>restore.mjs</code>。解压到 data/ 目录、按需运行 <code>node restore.mjs</code> 后重启即可恢复；凭据需重新填写。</div><Btn className="mt" onClick={() => dl('/api/backup')}>下载备份</Btn></Card>
       {preview && <Card title="Markdown 预览" extra={<Btn sm ghost onClick={() => setPreview(null)}>关闭</Btn>}><div style={{ maxHeight: 480, overflow: 'auto' }}><Markdown src={preview} /></div></Card>}
     </div>

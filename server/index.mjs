@@ -74,9 +74,11 @@ process.on('uncaughtException', e => console.error('[uncaught]', e));
 process.on('unhandledRejection', e => console.error('[unhandled]', e));
 
 const start = (port, tries = 0) => new Promise((resolve) => {
+  // 默认只监听回环；容器（R4-5）等显式场景可用 HOST / PAPERFLOW_HOST 覆盖绑定地址（Host 白名单仍只接受本机主机名）
+  const HOST = process.env.HOST || process.env.PAPERFLOW_HOST || '127.0.0.1';
   const onError = (e) => { if (e.code === 'EADDRINUSE' && tries < 20) { server.close(); resolve(start(port + 1, tries + 1)); } else { console.error('启动失败', e.message); process.exit(1); } };
   server.once('error', onError);
-  server.listen(port, '127.0.0.1', () => {
+  server.listen(port, HOST, () => {
     server.off('error', onError);
     const resumed = resumeInterrupted();
     startScheduler();
@@ -84,7 +86,7 @@ const start = (port, tries = 0) => new Promise((resolve) => {
     // 改为按「有启用模型」判定，与 llm/index.mjs 的 mode() 口径一致。
     const mode = q1("SELECT COUNT(*) c FROM models m JOIN providers p ON p.id=m.provider_id WHERE m.enabled=1 AND p.enabled=1").c ? 'model' : 'agent';
     try { const r = seedEvents(); if (r.seeded) console.log(`  事件台账：新增 ${r.seeded} 个事件`); } catch (e) { console.error('[events] seed', e.message); }
-  console.log(`\n  PaperFlow 已启动  →  http://127.0.0.1:${port}\n  数据目录 ${DATA_DIR} · 恢复未完成运行 ${resumed} 个 · LLM 模式 ${mode}\n`);
+  console.log(`\n  PaperFlow 已启动  →  http://127.0.0.1:${port}${HOST !== '127.0.0.1' && HOST !== 'localhost' ? `（监听 ${HOST}，请只通过本机端口映射访问）` : ''}\n  数据目录 ${DATA_DIR} · 恢复未完成运行 ${resumed} 个 · LLM 模式 ${mode}\n`);
     resolve(port);
   });
 });

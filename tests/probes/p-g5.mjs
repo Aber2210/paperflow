@@ -18,7 +18,7 @@ out.static = {
   graph_default_burst: /useState\(\{ semantic: 1, related: 1, cite: 1, tag: 1, burst: 1 \}\)/.test(graph) && graph.includes('同期交卷'),
   dashboard_burst_fields: dash.includes('b.window_start') && dash.includes('b.window_end') && dash.includes('b.labs') && dash.includes('b.paper_ids'),
   library_badges: lib.includes('p.has_pdf') && lib.includes('p.has_tex') && !lib.includes('p.pdf_path'),
-  readme_21_tables: readme.includes('21 张业务表') && !readme.includes('19 表'),
+  readme_22_tables: readme.includes('22 张业务表') && !readme.includes('21 张业务表') && !readme.includes('19 表'),
   readme_autodeepread_off: readme.includes('默认关；设为'),
   pkg_engines_start: pkg.engines?.node === '>=22.5' && String(pkg.scripts?.start || '').includes('--disable-warning=ExperimentalWarning') && !String(pkg.scripts?.start || '').includes('--no-warnings'),
   backup_copy_updated: [exportsJsx, settings].every(s => s.includes('paperflow.sqlite') && s.includes('restore.mjs') && s.includes('凭据已脱敏')),

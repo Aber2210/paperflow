@@ -8,6 +8,7 @@ import { AppCtx, nav, useRoute } from './app.jsx';
 import { Chip, Spin, useToast } from './ui.jsx';
 import Dashboard from './pages/Dashboard.jsx';
 import Library from './pages/Library.jsx';
+import Search from './pages/Search.jsx';
 import Pipeline from './pages/Pipeline.jsx';
 import Paper from './pages/Paper.jsx';
 import Workflow from './pages/Workflow.jsx';
@@ -25,7 +26,7 @@ class Boundary extends Component {
 }
 
 // 主定位是「可视化流水线式论文解读与管理」，AI 学术追踪是喂进流水线的一路论文来源，排在后面。
-const NAV = [['', '📊', '仪表盘'], ['library', '📚', '论文库'], ['pipeline', '🧭', '流水线'], ['tracker', '📡', 'AI 学术追踪'], ['graph', '🕸️', '关系图谱'], ['exports', '📦', '导出中心'], ['settings', '⚙️', '设置']];
+const NAV = [['', '📊', '仪表盘'], ['library', '📚', '论文库'], ['search', '🔎', '检索问答'], ['pipeline', '🧭', '流水线'], ['tracker', '📡', 'AI 学术追踪'], ['graph', '🕸️', '关系图谱'], ['exports', '📦', '导出中心'], ['settings', '⚙️', '设置']];
 
 function Shell() {
   const route = useRoute(); const [toast, toasts] = useToast();
@@ -40,6 +41,7 @@ function Shell() {
     const [a, id] = route.parts;
     if (!a) return <Dashboard />;
     if (a === 'library') return id ? <Paper id={id} /> : <Library />;
+    if (a === 'search') return <Search />;
     if (a === 'pipeline') return <Pipeline />;
     // 任务无 run_id（如事件核查任务 run_id=null）时不应跳到 /run/null（台账 BL-34 F-7）
     if (a === 'run') return id && id !== 'null' && id !== 'undefined' ? <Workflow id={id} /> : <div className="empty">运行不存在</div>;

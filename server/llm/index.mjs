@@ -4,6 +4,7 @@ import { chat } from './providers.mjs';
 import { checkLimits } from './limits.mjs';
 import { fakeResult, fakeModeOf } from './fake.mjs';
 import { compile, tok } from '../pipeline/compiler.mjs';
+import { costOf, normalizePricing, budgetCheck } from './pricing.mjs';
 
 // 档位判定实现见下方 inferTier（2026-12-12 重写；2026-12-21 规则口径：① 小体量直接低档 →
 // ② 名称高位标记（opus/pro/o1/o3/reason/70b…）且无降档后缀为高档 → ③ 上下文 ≥1M 为高档门槛，
@@ -142,9 +143,22 @@ export function parseJson(text) {
   return null;
 }
 
+// ---------- 成本计价与预算熔断（R4-6） ----------
+// 价格表与日/月上限存在 settings（llm.pricing / llm.dailyBudgetUsd / llm.monthlyBudgetUsd）；
+// 上限为 0 表示不限。llmCall 在真正发起任何模型调用前检查，达到上限直接抛错（budget 字段带状态）。
+export function pricingNow() { return normalizePricing(getSetting('llm.pricing', null)); }
+export function budgetStatus() {
+  const today = new Date().toISOString().slice(0, 10); const month = today.slice(0, 7);
+  const daily = q1('SELECT COALESCE(SUM(cost),0) c FROM llm_calls WHERE substr(ts,1,10)=?', today)?.c || 0;
+  const monthly = q1('SELECT COALESCE(SUM(cost),0) c FROM llm_calls WHERE substr(ts,1,7)=?', month)?.c || 0;
+  const dailyLimit = +getSetting('llm.dailyBudgetUsd', 0) || 0; const monthlyLimit = +getSetting('llm.monthlyBudgetUsd', 0) || 0;
+  const chk = budgetCheck({ dailyCost: daily, monthlyCost: monthly, dailyLimit, monthlyLimit });
+  return { today, month, dailyCostUsd: +daily.toFixed(6), monthlyCostUsd: +monthly.toFixed(6), dailyLimitUsd: dailyLimit, monthlyLimitUsd: monthlyLimit, blocked: chk.blocked, reason: chk.reason };
+}
 function logCall(o) {
-  run('INSERT INTO llm_calls(ts,run_id,node_key,provider,model,tier,tokens_in,tokens_out,ms,ok,error) VALUES(?,?,?,?,?,?,?,?,?,?,?)',
-    now(), o.runId || null, o.nodeKey || null, o.provider || null, o.model || null, o.tier || null, o.tokensIn ?? null, o.tokensOut ?? null, o.ms ?? null, o.ok ? 1 : 0, o.error || null);
+  const cost = o.ok ? costOf(pricingNow(), o.provider, o.model, o.tokensIn, o.tokensOut) : 0;
+  run('INSERT INTO llm_calls(ts,run_id,node_key,provider,model,tier,tokens_in,tokens_out,ms,ok,error,cost) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
+    now(), o.runId || null, o.nodeKey || null, o.provider || null, o.model || null, o.tier || null, o.tokensIn ?? null, o.tokensOut ?? null, o.ms ?? null, o.ok ? 1 : 0, o.error || null, cost);
 }
 // 运行代际校验：取消或 skip/retry 换代后，旧执行器在途的模型调用结果一律丢弃、不再记账（台账 F-15）。
 // 未传 generation（独立调用/测试）时只校验未取消。
@@ -172,6 +186,9 @@ export async function llmCall({ runId, nodeKey, tier, system, userTpl, items, js
     logCall({ runId, nodeKey, provider: 'fake', model: 'fake-model', tier, tokensIn: 0, tokensOut: 0, ms: 0, ok: 1 });
     return { ok: true, text, data, usage: { in: 0, out: 0 }, ms: 0, provider: 'fake', model: 'fake-model', via: 'model', ledger: { budget: 0, used: 0, items: [], dropped: [], fake: true } };
   }
+  // 预算熔断：日/月费用达到上限时在调用任何模型之前直接拒绝（错误带 budget 字段，pipeline 会按链路失败转 Agent）
+  const budget = budgetStatus();
+  if (budget.blocked) { const be = new Error('预算熔断：' + budget.reason + '（可在设置 → 成本预算调整上限或设为 0 关闭）'); be.budget = budget; throw be; }
   const chain = chainFor(tier); const errors = [];
   // 每个模型允许的原地重试次数（0 关闭）；默认 1 次
   const gatewayRetry = Math.max(0, Math.min(2, Number(getSetting('llm.gatewayRetry', 1)) || 0));

@@ -80,6 +80,7 @@ CREATE INDEX IF NOT EXISTS idx_edges_b ON paper_edges(b);
 CREATE TABLE IF NOT EXISTS paper_identifiers (paper_id TEXT PRIMARY KEY, openalex_id TEXT);
 CREATE INDEX IF NOT EXISTS idx_paper_identifiers_oa ON paper_identifiers(openalex_id);
 CREATE VIRTUAL TABLE IF NOT EXISTS papers_fts USING fts5(paper_id UNINDEXED, title, title_zh, abstract, reading, tags, tokenize='unicode61');
+CREATE TABLE IF NOT EXISTS paper_vectors (paper_id TEXT PRIMARY KEY, updated_at TEXT, dim INTEGER NOT NULL DEFAULT 96, vec TEXT NOT NULL);
 `);
 
 export const now = () => new Date().toISOString();
@@ -104,7 +105,7 @@ export function tx(fn) {
 }
 
 // 轻量迁移：已存在的表补充新列
-for (const [table, col, def] of [['nodes', 'deps', "TEXT NOT NULL DEFAULT '[]'"], ['agent_tasks', 'claimed_at', 'TEXT'], ['agent_tasks', 'claimed_by', 'TEXT'], ['runs', 'generation', 'INTEGER NOT NULL DEFAULT 0']]) {
+for (const [table, col, def] of [['nodes', 'deps', "TEXT NOT NULL DEFAULT '[]'"], ['agent_tasks', 'claimed_at', 'TEXT'], ['agent_tasks', 'claimed_by', 'TEXT'], ['runs', 'generation', 'INTEGER NOT NULL DEFAULT 0'], ['llm_calls', 'cost', 'REAL DEFAULT 0']]) {
   const has = db.prepare(`PRAGMA table_info(${table})`).all().some(c => c.name === col);
   if (!has) db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${def}`);
 }

@@ -16,7 +16,10 @@
     "test": "node --test test/unit.test.mjs test/routes.test.mjs",
     "lint": "eslint .",
     "check:public": "node scripts/public-sync.mjs",
-    "sync:public": "node scripts/public-sync.mjs --sync"
+    "sync:public": "node scripts/public-sync.mjs --sync",
+    "mcp": "node scripts/mcp-server.mjs",
+    "desktop": "node scripts/desktop.mjs",
+    "package:desktop": "node scripts/package-desktop.mjs"
   },
   "dependencies": {
     "@xyflow/react": "^12.0.0",

@@ -67,7 +67,7 @@ export default function Library() {
           <b>已选 {sel.length} 篇</b>
           <Select onChange={e => e.target.value && addTo(e.target.value)} value=""><option value="">加入分类…</option>{cols.filter(c => c.kind !== 'system').map(c => <option key={c.id} value={c.id}>{c.icon} {c.name}</option>)}</Select>
           <Btn sm onClick={bulkAnalyze}>批量精读</Btn>
-          <Btn sm onClick={() => dl('/api/papers/export?format=bibtex&ids=' + sel.join(','))}>BibTeX</Btn>
+          <Btn sm onClick={() => dl('/api/papers/export?format=bibtex&ids=' + sel.join(','))}>BibTeX</Btn><Btn sm onClick={() => dl('/api/papers/export?format=ris&ids=' + sel.join(','))}>RIS</Btn><Btn sm onClick={() => dl('/api/papers/export?format=zotero&ids=' + sel.join(','))}>Zotero</Btn>
           <Btn sm onClick={() => dl('/api/papers/export?format=csv&ids=' + sel.join(','))}>CSV</Btn>
           <Btn sm onClick={() => dl('/api/papers/export?format=json&ids=' + sel.join(','))}>JSON</Btn>
           <Btn sm danger onClick={() => remove(sel)}>删除</Btn>

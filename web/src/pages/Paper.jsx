@@ -7,7 +7,7 @@ import PdfViewer from './blocks/PdfViewer.jsx';
 import { MiniFlow } from './blocks/MiniFlow.jsx';
 
 const BLOCKS = ['', '📄 文献基本资料', '🧪 主要研究内容', '🛠 研究方法', '🔢 样本量', '📅 研究时间', '📊 图表解析', '🏆 主要结论', '💡 创新点', '⚠️ 局限性', '🔁 研究可复刻性', '🔑 核心要点总结'];
-const FORMATS = [['md', 'Markdown'], ['html', 'HTML'], ['docx', 'Word'], ['pptx', 'PPT'], ['json', 'JSON']];
+const FORMATS = [['md', 'Markdown'], ['html', 'HTML'], ['docx', 'Word'], ['pptx', 'PPT'], ['json', 'JSON'], ['ris', 'RIS']];
 const numOf = (v) => typeof v === 'number' ? v : typeof v === 'string' && /^\d+(\.\d+)?$/.test(v) ? +v : v && typeof v === 'object' ? numOf(v.score ?? v.rating ?? v.value) : 0;
 const stars = (n) => { const v = Math.max(0, Math.min(5, Math.round(numOf(n) || 0))); return v ? '★'.repeat(v) + '☆'.repeat(5 - v) + ` ${v}/5` : '—'; };
 
@@ -22,6 +22,8 @@ export default function Paper({ id }) {
   // force: 'model' 强制走外部 provider（手动解读）；'agent' 强制交给 Agent；不传则按论文归属自动决定
   const analyze = async (reread, force) => { try { const res = await post(`/api/papers/${id}/analyze`, { reread, force }); refreshBoot(); if (!res.done) nav('/run/' + res.id); else toast('该论文已有完成的精读'); } catch (e) { toast(e.message, 'err'); } };
   const remove = async () => { if (!confirm('确认删除该论文及其精读结果？')) return; try { await del('/api/papers/' + id); refreshBoot(); toast('已删除'); nav('/library'); } catch (e) { toast(e.message, 'err'); } };
+  // 多源元数据补全（R4-2）：按 DOI/标题查 Crossref / Semantic Scholar / PubMed / DBLP / OpenReview，只补空白字段
+  const enrich = async () => { try { const r = await post('/api/papers/' + id + '/enrich', {}); toast(r.filled?.length ? `已从 ${r.sourceLabel || r.source} 补全：${r.filled.join('、')}` : `元数据已完整（来源 ${r.sourceLabel || r.source}）`); d.refresh(); } catch (e) { toast(e.message, 'err'); } };
   if (!p) return <div className="muted">加载中…</div>;
   const doc = d.data.doc; const blocks = reading?.blocks || {}; const activeRun = d.data.runs.find(x => ['queued', 'running', 'waiting_agent'].includes(x.status));
   const b8 = blocks.block08?.data || {}, b10 = blocks.block10?.data || {}, b11 = blocks.block11?.data || {};
@@ -43,6 +45,7 @@ export default function Paper({ id }) {
         <Btn onClick={() => analyze(true, 'model')} title="强制由外部 provider 直接解读（不进 Agent 等待队列）">手动解读</Btn>
         <Btn ghost onClick={() => analyze(true, 'agent')} title="强制交给 Agent 解读">交给 Agent</Btn>
         {reading && <Select onChange={e => e.target.value && dl(`/api/papers/${id}/export?format=${e.target.value}`)} defaultValue=""><option value="">导出…</option>{FORMATS.map(([k, l]) => <option key={k} value={k}>{l}</option>)}</Select>}
+        <Btn onClick={enrich} title="按 DOI/标题从 Crossref / Semantic Scholar / PubMed / DBLP / OpenReview 补全空白元数据">补全元数据</Btn>
         <Btn onClick={() => setEdit(true)}>编辑</Btn>
         <Btn ghost onClick={remove}>删除</Btn>
       </div>

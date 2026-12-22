@@ -79,6 +79,8 @@ export function exportPaper(p, format) {
   const md = enrichedMarkdown(p, r);
   if (format === 'docx') return { buf: docxFromMarkdown(md.replace(/^> .*$/gm, '').replace(/\n{3,}/g, '\n\n'), `${p.title_zh || p.title || '文献精读'} · PaperFlow`), mime: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', name: base + '.docx' };
   if (format === 'pptx') return { buf: pptxFromMarkdown(readingMarkdown(p, r) || md, `${p.title_zh || p.title || '文献精读'}`), mime: 'application/vnd.openxmlformats-officedocument.presentationml.presentation', name: base + '.pptx' };
+  if (format === 'ris') return { buf: Buffer.from(risOne(p), 'utf8'), mime: 'application/x-research-info-systems; charset=utf-8', name: base + '.ris' };
+  if (format === 'zotero') return { buf: Buffer.from(JSON.stringify(zoteroJson([p]), null, 2), 'utf8'), mime: 'application/json; charset=utf-8', name: base + '.zotero.json' };
   throw Object.assign(new Error(`不支持的导出格式：${format}`), { status: 400 });
 }
 
@@ -128,5 +130,50 @@ export function csvLine(p) {
   return CSV_COLS.map(c => csvCell(c === 'tags' ? p.tags : c === 'one_line' ? (p.one_line ?? r?.one_line) : c === 'importance' ? (p.importance ?? r?.importance) : p[c])).join(',') + '\n';
 }
 export function csv(papers) { return csvHead() + papers.map(csvLine).join('').replace(/\n$/, ''); }
+
+// ---------- RIS / Zotero (CSL-JSON) 导出（R4-4） ----------
+// RIS：EndNote / Zotero / NoteExpress 等通用引文格式；每行 "XX  - 值"，以 ER  - 结束。
+const risClean = (v) => String(v ?? '').replace(/[\r\n]+/g, ' ').replace(/\s+/g, ' ').trim();
+export function risOne(p) {
+  const r = readingOf(p);
+  const lines = [];
+  const push = (tag, v) => { const t = risClean(v); if (t) lines.push(`${tag}  - ${t}`); };
+  const type = p.arxiv_id && !p.venue ? 'UNPB' : (p.venue || p.doi ? 'JOUR' : 'GEN');
+  push('TY', type);
+  push('TI', p.title || p.title_zh || '');
+  if (p.title_zh && p.title_zh !== p.title) push('TT', p.title_zh);
+  for (const a of (p.authors || [])) push('AU', a);
+  push('PY', p.year || '');
+  if (p.published_date) push('DA', String(p.published_date).replace(/-/g, '/'));
+  push('JO', p.venue || '');
+  push('DO', p.doi || '');
+  if (p.arxiv_id) push('AN', 'arXiv:' + p.arxiv_id);
+  push('UR', p.arxiv_id ? `https://arxiv.org/abs/${p.arxiv_id}` : (p.url || (p.doi ? 'https://doi.org/' + p.doi : '')));
+  push('AB', p.abstract || (r?.one_line ? r.one_line : ''));
+  for (const t of (p.tags || [])) push('KW', t);
+  push('N1', r?.one_line || '');
+  lines.push('ER  -');
+  return lines.join('\r\n') + '\r\n';
+}
+// Zotero：CSL-JSON（Zotero「文件 → 导入」可直接识别）；作者按「姓在前/名在后」拆 family/given。
+export function zoteroItem(p) {
+  const authors = (p.authors || []).map(name => {
+    const s = String(name || '').trim(); const i = s.lastIndexOf(' ');
+    return i > 0 ? { family: s.slice(i + 1), given: s.slice(0, i) } : (s ? { family: s } : null);
+  }).filter(Boolean);
+  const item = { id: p.id, type: (p.venue || p.doi) ? 'article-journal' : 'manuscript', title: p.title || p.title_zh || '' };
+  if (p.title_zh && p.title_zh !== p.title) item.note = '中文标题：' + p.title_zh;
+  if (authors.length) item.author = authors;
+  if (p.year) item.issued = { 'date-parts': [[+p.year]] };
+  if (p.venue) item['container-title'] = p.venue;
+  if (p.doi) item.DOI = p.doi;
+  if (p.arxiv_id) { item.number = 'arXiv:' + p.arxiv_id; item.URL = 'https://arxiv.org/abs/' + p.arxiv_id; }
+  else if (p.url) item.URL = p.url;
+  if (p.abstract) item.abstract = p.abstract;
+  if (Array.isArray(p.tags) && p.tags.length) item.keyword = p.tags.join(', ');
+  if (p.notes) item['note'] = [item.note, p.notes].filter(Boolean).join('\n');
+  return item;
+}
+export function zoteroJson(papers) { return (papers || []).map(zoteroItem); }
 
 export { xmlOk };

@@ -30,7 +30,7 @@ const checks = {
   anchors_r1c18: ['README.md:34', 'README.md:36', 'README.md:48', 'README.md:53', 'README.md:58', 'README.md:68', 'README.md:70', 'README.md:78', 'README.md:128-135'].every(a => c2.includes(a)) && ['CL-43', 'CL-44', 'CL-45', 'CL-46', 'CL-47', 'CL-48', 'CL-49', 'CL-50'].every(x => ids.includes(x)),
   anchors_r1c19: ['Dashboard.jsx:53', 'Pipeline.jsx:81', 'Settings.jsx:167', 'Tracker.jsx:47', 'ImportModal.jsx:19-40'].every(a => c2.includes(a)) && ['CL-51', 'CL-52', 'CL-53', 'CL-54', 'CL-55', 'CL-56', 'CL-57', 'CL-58', 'CL-59'].every(x => ids.includes(x)),
   updated_state_terms: c2.includes('POST /api/agent/next') && c2.includes('21 张业务表') && c2.includes('默认关') && c2.includes('paperflow.sqlite'),
-  readme_matches: readme.includes('`POST /api/agent/next`') && readme.includes('21 张业务表') && readme.includes('默认关；设为') && readme.includes('paperflow.sqlite') && readme.includes('exa-search.mjs') && readme.includes('重评等级与 AI 署名'),
+  readme_matches: readme.includes('`POST /api/agent/next`') && readme.includes('22 张业务表') && readme.includes('默认关；设为') && readme.includes('paperflow.sqlite') && readme.includes('exa-search.mjs') && readme.includes('重评等级与 AI 署名'),
   ui_matches: dashboard.includes('三种桥接之一接管') && dashboard.includes('等待期间释放并发槽')
     && pipeline.includes('默认只捞取「AI 攻克开放难题」与「事件台账材料」')
     && settings.includes('全链失败则生成 Agent 任务') && settings.includes('POST /api/agent/next') && settings.includes('最多 2000 篇') && settings.includes('CJK ×1.1 + 其他字符 /3.4')

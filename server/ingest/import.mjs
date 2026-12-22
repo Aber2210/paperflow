@@ -290,7 +290,7 @@ function syncIdentifiers(paperId, meta) {
 
 export function getPaper(id) { return rowToPaper(q1(`SELECT ${PAPER_COLS} FROM papers WHERE id=?`, id)); }
 export function updatePaper(id, patch) {
-  const cols = ['title', 'title_zh', 'year', 'doi', 'venue', 'abstract', 'status', 'collections', 'tags', 'rating', 'notes', 'lab', 'field', 'tracker_status', 'research_type', 'meta', 'reading', 'figures', 'published_date', 'pages', 'sources', 'kind'];
+  const cols = ['title', 'title_zh', 'year', 'doi', 'venue', 'abstract', 'status', 'authors', 'arxiv_id', 'collections', 'tags', 'rating', 'notes', 'lab', 'field', 'tracker_status', 'research_type', 'meta', 'reading', 'figures', 'published_date', 'pages', 'sources', 'kind'];
   const sets = [], vals = [];
   for (const [k, v] of Object.entries(patch)) if (cols.includes(k)) { sets.push(`${k}=?`); vals.push(v !== null && typeof v === 'object' ? S(v) : v); }
   // 同步物化列（见 db.mjs）：列表/事件台账/图谱读 one_line / importance 时不再解析 80KB 的 reading JSON
