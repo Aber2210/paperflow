@@ -6,7 +6,7 @@ import { scanHubs, invalidateHubOverview } from './hub.mjs';
 import { scanArxivAiMention, applyVerify, verifyStale } from './events.mjs';
 import { pumpDigest, saveBrief, digestCounts } from './digest.mjs';
 import { startRun, fallbackStaleWaiting, recoverOrphanWaiting, cleanupPendingAgentTasks } from '../pipeline/engine.mjs';
-import { syncMathUniverse } from '../mathuniverse.mjs';
+import { scheduleMathSync } from '../mathuniverse.mjs';
 import { routeFor, llmCall, createAgentTask } from '../llm/index.mjs';
 import { getPrompt, fill } from '../skills.mjs';
 import { scheduleDue } from './schedule.mjs';
@@ -331,7 +331,7 @@ export function startScheduler() {
     try { cleanupPendingAgentTasks(); } catch {}
     try { recoverOrphanWaiting(); } catch {}
     kickDigest();
-    try { syncMathUniverse(); } catch {}
+    try { scheduleMathSync(0); } catch {}
     bootCatchUp();
   }, 15000);
 }

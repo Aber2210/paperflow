@@ -6,6 +6,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { Worker } from 'node:worker_threads';
 import { Marked } from 'marked';
 import { ROOT, TMP_DIR, q, q1, getSetting, setSetting } from './db.mjs';
 
@@ -327,13 +328,29 @@ function mathSignature(D) {
     legacy: fs.existsSync(path.join(D, 'ai-progress.json')),
   })).digest('hex').slice(0, 24);
 }
-// 数据变化后去抖触发（替代每分钟 tick 无条件同步）
+// 数据变化后去抖触发（替代每分钟 tick 无条件同步）。
+// R8 部署验证：真实 1.5GB 库首次同步（全量 build/render/写 39 页 + 凭据扫描）可阻塞事件循环约 19s，改为独立 worker 线程执行。
 let _mathTimer = null;
+let _mathWorker = null;
+let _mathAgain = false;
+function runMathSyncWorker() {
+  if (_mathWorker) { _mathAgain = true; return; }
+  const w = new Worker(new URL('./math-worker.mjs', import.meta.url), { workerData: { manual: false } });
+  _mathWorker = w;
+  w.on('message', (m) => { if (m && !m.ok) console.error('[mathuniverse] scheduled sync', m.error); });
+  w.on('error', (e) => console.error('[mathuniverse] scheduled sync', e.message));
+  w.on('exit', () => {
+    if (_mathWorker === w) _mathWorker = null;
+    if (_mathAgain) { _mathAgain = false; runMathSyncWorker(); }
+  });
+  w.unref?.();
+}
 export function scheduleMathSync(ms = 2500) {
+  if (_mathWorker) { _mathAgain = true; return; }
   if (_mathTimer) return;
   _mathTimer = setTimeout(() => {
     _mathTimer = null;
-    try { syncMathUniverse({ manual: false }); } catch (e) { console.error('[mathuniverse] scheduled sync', e.message); }
+    runMathSyncWorker();
   }, ms);
   _mathTimer.unref?.();
 }

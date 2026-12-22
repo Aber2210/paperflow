@@ -320,9 +320,8 @@ CREATE TRIGGER IF NOT EXISTS papers_fts_ad AFTER DELETE ON papers BEGIN
 END;
 `);
 
-// R8-P2-09：sqlite_stat1 长期为空，查询规划器按默认选择性估计；打开连接后跑一次有界的 PRAGMA optimize
-// （无统计信息且发现需要时才 ANALYZE，代价受 SQLite 内部控制），并随超大表统计信息更新。
-try { db.exec('PRAGMA optimize;'); } catch { /* 统计信息更新失败不影响读写 */ }
+// R8-P2-09 备注：曾在模块加载时执行 PRAGMA optimize，但实测在 1.5GB 生产库（sqlite_stat1 为空）首启会触发
+// 全量 ANALYZE：阻塞 listen 数分钟并写十几 MB WAL。该统计维护不再放在启动路径（见台账 R8 部署验证记录）。
 
 export function rowToPaper(r) {
   if (!r) return null;
