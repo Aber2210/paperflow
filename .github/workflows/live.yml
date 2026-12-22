@@ -34,6 +34,9 @@ jobs:
           PF_OPENALEX_MAILTO: ${{ secrets.PF_OPENALEX_MAILTO }}
         run: node tests/live/live-apis.mjs
 
+      - name: Live metadata sources (Crossref / Semantic Scholar / PubMed / DBLP / OpenReview)
+        run: node tests/live/live-metasources.mjs
+
       - name: Live LLM provider
         env:
           PF_LLM_BASE_URL: ${{ secrets.PF_LLM_BASE_URL }}

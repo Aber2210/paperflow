@@ -3,7 +3,7 @@
 // 动机：AI 进展材料每天新增数十篇，走管线每篇产生 18 个节点 + 数万字上下文 + 数百 KB 文档（docs 248MB），
 // 历史 1,246 次 tracker-auto 只完成 6 篇；速读每篇约 2~3k tokens 输入、<1KB 存储，可日更批量处理。
 import { q, q1, run, J, S, now, getSetting } from '../db.mjs';
-import { createAgentTask } from '../llm/index.mjs';
+import { createAgentTask, llmCall, routeFor } from '../llm/index.mjs';
 
 // 北京时间当日 00:00 对应的 UTC ISO 串（与 tracker/index.mjs 的 bjMidnightISO 同口径，配额按北京时间切日）
 export const bjDayStartISO = () => { const t = Date.now() + 8 * 3600e3; const m = t - (t % 864e5); return new Date(m - 8 * 3600e3).toISOString(); };
@@ -62,22 +62,26 @@ export function saveBrief(paperId, data, reviewer = 'agent') {
   return true;
 }
 
-// 入队速读任务。闸门（全部可在 tracker.schedule 里调）：
-//   autoDigest（默认开，显式 false 才关）、digestPerRound（每轮最多 8）、maxDigestPending（待处理上限 24）、dailyDigestBudget（每日 30）。
+// 入队/生成速读任务（R5-3）：`routeFor('tracker') === 'model'` 时直接由低档模型生成并写入 briefs（不再积压 pending 任务）；
+// Agent 模式（无模型 / Agent 会话租约有效 / tracker.agentOnly=true）仍生成 `digest` Agent 任务等待接管。
+// 闸门（全部可在 tracker.schedule 里调）：
+//   autoDigest（默认开，显式 false 才关）、digestPerRound（每轮最多 8）、maxDigestPending（Agent 模式待处理上限 24）、dailyDigestBudget（每日 30）。
 // 选材优先级：今日新增 > 事件材料（event-materials）> 其余 tracker 论文；已精读（status=read）、已有 brief、已有待处理 digest 任务的跳过。
-export function pumpDigest() {
+export async function pumpDigest() {
   const s = getSetting('tracker.schedule', {});
   if (s.autoDigest === false) return { created: 0, reason: '已关闭自动速读' };
+  const mode = routeFor('tracker');
   const perRound = Math.max(1, +(s.digestPerRound ?? 8) || 8);
   const capPending = Math.max(1, +(s.maxDigestPending ?? 24) || 24);
-  const dailyBudget = Math.max(0, +(s.dailyDigestBudget ?? 30) || 0);
+  const dailyBudget = Math.max(0, +(s.dailyDigestBudget ?? 30) || 30);
   const dayStart = bjDayStartISO();
   const pending = q1("SELECT COUNT(*) c FROM agent_tasks WHERE node_key='digest' AND status='pending'").c;
-  let room = Math.min(perRound, capPending - pending);
-  if (room <= 0) return { created: 0, pending, capPending, reason: '速读任务待处理已达上限' };
+  // 模型模式：待处理 Agent 任务不再阻塞（旧任务由 cleanupPendingAgentTasks 清理），只受每日配额与本轮条数约束
+  let room = mode === 'model' ? perRound : Math.min(perRound, capPending - pending);
+  if (room <= 0) return { created: 0, mode, pending, capPending, reason: '速读任务待处理已达上限' };
   if (dailyBudget > 0) {
     const used = q1("SELECT COUNT(*) c FROM agent_tasks WHERE node_key='digest' AND created_at>=?", dayStart).c;
-    if (used >= dailyBudget) return { created: 0, pending, used, dailyBudget, reason: '今日速读配额已满' };
+    if (used >= dailyBudget) return { created: 0, mode, pending, used, dailyBudget, reason: '今日速读配额已满' };
     room = Math.min(room, dailyBudget - used);
   }
   const rows = q(`SELECT p.id, p.title, p.title_zh, p.authors, p.year, p.venue, p.lab, p.arxiv_id, p.doi, p.url, p.abstract
@@ -88,6 +92,18 @@ export function pumpDigest() {
       AND NOT EXISTS (SELECT 1 FROM agent_tasks t WHERE t.paper_id=p.id AND t.node_key='digest' AND t.status='pending')
     ORDER BY (p.created_at>=?) DESC, (p.collections LIKE '%"event-materials"%') DESC, p.created_at DESC
     LIMIT ?`, dayStart, room);
+  if (mode === 'model') {
+    let created = 0; const errors = [];
+    for (const p of rows) {
+      try {
+        const r = await llmCall({ nodeKey: 'digest', tier: 'low', system: DIGEST_SYSTEM, userTpl: '{{INPUT}}', items: [{ key: 'paper', title: '论文元数据与摘要', priority: 1, text: digestContext(p) }], maxTokens: 900, schema: DIGEST_SCHEMA });
+        const v = r.data || {}; const oneLine = String(v.one_line || '').trim();
+        if (!oneLine || !Array.isArray(v.points) || !String(v.why || '').trim()) { errors.push({ id: p.id, error: '速读结果缺必填字段' }); continue; }
+        if (saveBrief(p.id, v, 'model')) created++;
+      } catch (e) { errors.push({ id: p.id, error: String(e.message || e).slice(0, 160) }); break; } // 提供方失败（含预算熔断）停止本轮，避免连续失败
+    }
+    return { created, mode: 'model', scanned: rows.length, dailyBudget, ...(errors.length ? { errors } : {}) };
+  }
   let created = 0;
   for (const p of rows) {
     try {
@@ -95,7 +111,7 @@ export function pumpDigest() {
       created++;
     } catch (e) { console.error('[digest]', e.message); }
   }
-  return { created, pending: pending + created, dailyBudget, scanned: rows.length };
+  return { created, mode: 'agent', pending: pending + created, dailyBudget, scanned: rows.length };
 }
 
 export function digestCounts() {

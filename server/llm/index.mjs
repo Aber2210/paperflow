@@ -90,16 +90,16 @@ export function mode() {
   if (agentPresenceActive()) return 'agent';       // 定时任务 / Agent 正在运行 → Agent 模式
   return has ? 'model' : 'agent';                  // 否则 → provider（模型）模式；没配模型时仍只能 Agent 接管
 }
-// 按运行种类决定路由：
-//   manual  —— 手工导入的论文，默认走外部 provider（直连通道）；无模型时回落 Agent；
-//   tracker / 事件材料 —— 每日更新的材料与已确认论文：默认由 Agent 处理，不允许默认进 provider 队列
-//                        （tracker.agentOnly=false 才会在非 Agent 运行时回落 provider）。
-// 任何 kind 在 Agent 会话租约有效期内都走 Agent 模式（由会话中的 Agent / subagent 完成）。
+// 按运行种类决定路由（R5-3 新口径，解决「每天更新都积压大量待 Agent 认领任务」）：
+//   默认：有可用模型 → model（由 provider 处理）；无模型才回落 agent。
+//   Agent 会话租约有效期内（agentPresenceActive）→ agent（由会话中的 Agent / subagent 完成）。
+//   tracker.agentOnly=true 显式开启 → tracker 类（追踪论文 / 事件材料 / digest / judge）强制 agent（旧行为保留为开关）。
+//   manual —— 手工导入的论文：有模型时同样走 provider（直连通道由 startRun 决定 lane）。
 export function routeFor(kind) {
   const has = activeModels().length > 0;
   if (agentPresenceActive()) return 'agent';
-  if (kind === 'manual') return has ? 'model' : 'agent';
-  return getSetting('tracker.agentOnly', true) === false && has ? 'model' : 'agent';
+  if (getSetting('tracker.agentOnly', false) === true) return 'agent';
+  return has ? 'model' : 'agent';
 }
 
 export function routerState() {

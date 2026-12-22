@@ -6,7 +6,8 @@ import { fileURLToPath } from 'node:url';
 import { Router, json, parseRequest, sendFile, sseInit, emit, HttpError } from './http.mjs';
 import { q, q1, run, J, S, now, uid, getSetting, setSetting, rowToPaper, PAPER_COLS, DATA_DIR, tx } from './db.mjs';
 import { importLink, importUpload, getPaper, updatePaper, deletePaper } from './ingest/import.mjs';
-import { startRun, runSummary, runSummaries, cancelRun, retryRun, skipNode, activeRunsLite, activeRunCount } from './pipeline/engine.mjs';
+import { startRun, runSummary, runSummaries, cancelRun, retryRun, skipNode, setRunRoute, cleanupPendingAgentTasks, activeRunsLite, activeRunCount } from './pipeline/engine.mjs';
+import { mathStatus, syncMathUniverse } from './mathuniverse.mjs';
 import { routerState, inferTier, chainFor, activeModels, submitAgentTask, claimNextAgentTask, LEASE_MS, touchAgentPresence, agentPresence, clearAgentPresence, budgetStatus, pricingNow } from './llm/index.mjs';
 import { listModels, PROTOCOLS, baseOf, chat } from './llm/providers.mjs';
 import { workflowFor, parseBlocks } from './skills.mjs';
@@ -42,7 +43,9 @@ router.get('/api/bootstrap', H(() => ({
   router: routerState(), collections: q('SELECT * FROM collections ORDER BY sort, created_at'), skills: q('SELECT id,name,slug,version,description,source,enabled,is_default,length(body) size,updated_at FROM skills ORDER BY is_default DESC, id'),
   prompts: q('SELECT * FROM prompts ORDER BY key'), protocols: PROTOCOLS, settings: publicSettings(), labs: labs(), activeRuns: activeRunsLite(24), activeCount: activeRunCount(),
 })));
-const PUBLIC = ['profile.research', 'profile.name', 'agent.budgetTokens', 'agent.maxWaitingRuns', 'pipeline.shortCircuitTokens', 'pipeline.qaCritic', 'pipeline.maxFiguresPerCall', 'tracker.labs', 'tracker.fields', 'tracker.fieldFilter', 'tracker.openalexKey', 'tracker.mailto', 'tracker.schedule', 'tracker.userResearchFields', 'tracker.githubToken', 'tracker.normalConcurrency', 'llm.fake', 'llm.progressRoute', 'llm.pricing', 'llm.dailyBudgetUsd', 'llm.monthlyBudgetUsd'];
+const PUBLIC = ['profile.research', 'profile.name', 'agent.budgetTokens', 'agent.maxWaitingRuns', 'pipeline.shortCircuitTokens', 'pipeline.qaCritic', 'pipeline.maxFiguresPerCall', 'tracker.labs', 'tracker.fields', 'tracker.fieldFilter', 'tracker.openalexKey', 'tracker.mailto', 'tracker.schedule', 'tracker.userResearchFields', 'tracker.githubToken', 'tracker.normalConcurrency', 'llm.fake', 'llm.progressRoute', 'llm.pricing', 'llm.dailyBudgetUsd', 'llm.monthlyBudgetUsd', 'mathuniverse.dir', 'mathuniverse.autoSync'];
+// 影响 MathUniverse 展示内容的设置键（保存后触发单源同步；无变化不写盘）
+const MATH_SETTING_KEYS = new Set(['profile.research', 'profile.name', 'tracker.labs', 'tracker.fields', 'tracker.userResearchFields', 'mathuniverse.dir', 'mathuniverse.autoSync']);
 // 密钥类设置：只回显「是否已配置」（******），保存时传回占位符不会覆盖真实值。
 // openalexKey 此前是明文回传，与 githubToken 的策略不一致（台账 S-05）。
 const SECRETS = new Set(['tracker.githubToken', 'tracker.openalexKey']);
@@ -51,13 +54,18 @@ const publicSettings = () => Object.fromEntries(PUBLIC.map(k => [k, SECRETS.has(
 router.get('/api/settings', H(() => publicSettings()));
 router.put('/api/settings', H(async (req) => {
   const body = await parseRequest(req);
+  let touchedMath = false;
   for (const [k, v] of Object.entries(body)) {
     if (!PUBLIC.includes(k)) continue;
     if (SECRETS.has(k) && v === MASK) continue;              // 占位符回传：保持原值
     if (k === 'tracker.githubToken' && v === '') continue;   // 该键没有 UI 入口，空值视为「未改动」，避免误清
     setSetting(k, v);
+    if (MATH_SETTING_KEYS.has(k)) touchedMath = true;
   }
-  return publicSettings();
+  const out = publicSettings();
+  // 展示相关设置更新后立即同步到 /math-universe/main.html（R5-4 单源）；失败不影响设置保存，摘要放 _sync
+  if (touchedMath) { try { out._sync = syncMathUniverse({ manual: true }); } catch (e) { out._sync = { ok: false, error: e.message }; } }
+  return out;
 }));
 
 // ---------- 论文 ----------
@@ -196,6 +204,8 @@ router.get('/api/runs/:id/events', H((req, res, params) => { sseInit(res, 'run:'
 router.post('/api/runs/:id/retry', H(async (req, res, params) => retryRun(params.id, await parseRequest(req))));
 router.post('/api/runs/:id/cancel', H((req, res, params) => cancelRun(params.id)));
 router.post('/api/runs/:id/skip', H(async (req, res, params) => skipNode(params.id, (await parseRequest(req)).node)));
+// 运行中手动切换通道（R5-3）：model ↔ agent，立即生效（waiting_agent 转 model 会交还 pending 任务并续跑）
+router.post('/api/runs/:id/route', H(async (req, res, params) => setRunRoute(params.id, (await parseRequest(req)).route)));
 router.get('/api/runs/:id/export', H((req, res, params, query) => { const r = q1('SELECT paper_id FROM runs WHERE id=?', params.id); const p = fullPaper(r?.paper_id); need(p?.reading, '运行尚未产出精读内容', 404); const out = exportPaper(p, query.format || 'md'); sendFile(res, tmpPath(out.buf, out.name), out.name, out.mime); return { __raw: true }; }));
 
 // ---------- Provider / 模型 ----------
@@ -323,6 +333,8 @@ router.post('/api/agent/tasks/:id/submit', H(async (req, res, params) => { const
 router.post('/api/agent/tasks/:id/cancel', H((req, res, params) => { run("UPDATE agent_tasks SET status='cancelled' WHERE id=? AND status='pending'", params.id); return { ok: true }; }));
 // 交还 provider：只把任务标 handed_over，不续 Agent 会话租约（续约会让 mode 继续停留在 agent，与「交还模型」相反）
 router.post('/api/agent/handover', H(async (req) => { const b = await parseRequest(req); const ids = b.ids || q("SELECT id FROM agent_tasks WHERE status='pending'").map(t => t.id); for (const id of ids) run("UPDATE agent_tasks SET status='handed_over' WHERE id=? AND status='pending'", id); return { ok: true, count: ids.length, mode: routerState().mode }; }));
+// 清理过期待认领任务（R5-3）：默认按 agent.taskTtlHours（默认 24h）取消/交还旧 pending，并回收无执行器的孤儿等待运行；body {olderThanHours, all:true}
+router.post('/api/agent/cleanup', H(async (req) => cleanupPendingAgentTasks((await parseRequest(req)) || {})));
 router.get('/api/agent/export', H((req, res, params, query) => { const items = q("SELECT * FROM agent_tasks WHERE status='pending' ORDER BY created_at").map(t => ({ id: t.id, node: t.node_key, title: t.title, instruction: t.instruction })); res.writeHead(200, { 'Content-Type': 'application/x-ndjson; charset=utf-8', 'Content-Disposition': `attachment; filename="paperflow-agent-tasks.ndjson"` }); res.end(items.map(i => JSON.stringify(i)).join('\n')); return { __raw: true }; }));
 
 // ---------- 追踪器 ----------
@@ -364,7 +376,7 @@ router.post('/api/tracker/events/:id/verify', H((req, res, params) => events.ver
 router.post('/api/tracker/events/scan', H(async (req) => { const b = await parseRequest(req); return scanEventsSafe(b || {}); }));
 router.post('/api/tracker/deep-read', H(async (req) => { const b = await parseRequest(req); const force = b.force === 'model' || b.force === 'agent' ? b.force : undefined; const out = []; for (const id of b.ids || []) { try { out.push({ id, ...startRun(id, { trigger: 'tracker-manual', force }) }); } catch (e) { out.push({ id, error: e.message }); } } tracker.invalidateOverview(); return { started: out }; }));
 // 速读队列：手动触发一轮（每日自动由调度器 tick 调用 pumpDigest；此处用于排障与立即补批）
-router.post('/api/tracker/digest', H(() => { const r = tracker.pumpDigest(); tracker.invalidateOverview(); return r; }));
+router.post('/api/tracker/digest', H(async () => { const r = await tracker.pumpDigest(); tracker.invalidateOverview(); return r; }));
 router.get('/api/tracker/repos', H((req, res, params, query) => { const w = query.org ? "WHERE org=?" : ''; const p = query.org ? [query.org] : []; return { items: q(`SELECT * FROM github_repos ${w} ORDER BY pushed_at DESC LIMIT 120`, ...p), orgs: [...new Set(q('SELECT org FROM github_repos').map(r => r.org))] }; }));
 // 覆盖审计每次载入 1.29 万条 tracker_items 并逐行 JSON.parse（warm ~150ms，HTTP 0.4–1.3s），追踪页每 15s 轮询一次（不管当前在哪个 Tab）。
 // 20s 缓存 + 前端降频后，同一窗口内多标签页共享一份结果。
@@ -470,6 +482,11 @@ const statsPayload = memo(5000, () => {
   };
 });
 router.get('/api/stats', H(() => statsPayload()));
+
+// ---------- MathUniverse 展示同步（R5-4，DB 单源 → /math-universe/main.html + materials） ----------
+router.get('/api/mathuniverse/status', H(() => mathStatus()));
+// body {force:true} 强制重写 main.html 与全部材料页；默认增量（无变化不写盘）
+router.post('/api/mathuniverse/sync', H(async (req) => { const b = (await parseRequest(req)) || {}; return syncMathUniverse({ manual: true, force: b.force === true }); }));
 
 // 全库备份：独立进程打包（VACUUM INTO 快照 + 全部业务表 + 脱敏 + 附件），主进程只流式回传文件，
 // 不再同步压缩阻塞事件循环（台账 F-19）。

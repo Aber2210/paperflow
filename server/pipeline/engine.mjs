@@ -23,6 +23,8 @@ let dslots = 0; const dwaiters = [];
 const dAcquire = () => { const lim = directLimit(); if (dslots < lim) { dslots++; return Promise.resolve(); } return new Promise(r => dwaiters.push(r)); };
 const dRelease = () => { const w = dwaiters.shift(); if (w) w(); else dslots = Math.max(0, dslots - 1); };
 const queue = []; const dqueue = []; const scheduled = new Set(); const inflight = new Set(); const dinflight = new Set();
+// live：本进程内仍有存活执行器的运行（含 parked 等待 Agent 中的）。孤儿回收据此区分「有执行器在等」与「只剩 DB 行的等待运行」。
+const live = new Set();
 // parked：已进入 waiting_agent、等待外部 Agent 领取的运行。它们不占「在途」名额：
 // 此前把它们算在 inflight 里，8 个 parked（cap = normalConcurrency+4 = 8）就把引擎塞满，
 // 之后所有新运行永远停在 queued（12-15 实测 9 个 tracker-manual 运行被饿死），与「等待 Agent 期间释放并发槽」的设计相悖。
@@ -100,16 +102,16 @@ function pump() {
   while (dinflight.size < directLimit() && dqueue.length) {
     const id = dqueue.shift();
     if (dinflight.has(id)) { pendingGen.add(id); continue; }
-    dinflight.add(id);
+    dinflight.add(id); live.add(id);
     const gen = runState(id)?.generation || 0;
-    executeRun(id, gen).catch(e => console.error('[run]', id, e)).finally(() => { dinflight.delete(id); flushPendingGen(); pump(); });
+    executeRun(id, gen).catch(e => console.error('[run]', id, e)).finally(() => { dinflight.delete(id); live.delete(id); flushPendingGen(); pump(); });
   }
   while (inflight.size + reservedInflight < inflightCap() && queue.length) {
     const id = queue.shift();
     if (inflight.has(id)) { pendingGen.add(id); continue; }
-    inflight.add(id);
+    inflight.add(id); live.add(id);
     const gen = runState(id)?.generation || 0;
-    executeRun(id, gen).catch(e => console.error('[run]', id, e)).finally(() => { inflight.delete(id); parked.delete(id); flushPendingGen(); pump(); });
+    executeRun(id, gen).catch(e => console.error('[run]', id, e)).finally(() => { inflight.delete(id); parked.delete(id); live.delete(id); flushPendingGen(); pump(); });
   }
 }
 
@@ -161,8 +163,12 @@ function makeCtx(runId, gen = 0) {
   const row = q1('SELECT * FROM runs WHERE id=?', runId);
   const kind = row?.kind; const cfg = J(row?.config, {}) || {};
   ctx.kind = kind; ctx.direct = runIsDirect(row);
-  // 路由以启动时写进 config 的 mode 为准（force 优先），旧运行没有 mode 时按归属回退
-  ctx.route = cfg.mode === 'model' || cfg.mode === 'agent' ? cfg.mode : routeFor(ctx.direct ? 'manual' : (kind || 'tracker'));
+  // 路由口径（R5-3）：强制 agent（forced==='agent'）永远走 Agent；强制/记录为 model 走 provider；
+  // 其余（含旧版本按默认值写下的 mode='agent' 且 forced 为空）按当前 routeFor 重新判定 —— 否则 R5 改默认模型优先后，
+  // 历史上排队/恢复的运行仍会卡在旧 Agent 路由上。
+  const kindRoute = routeFor(ctx.direct ? 'manual' : (kind || 'tracker'));
+  ctx.route = cfg.forced === 'agent' ? 'agent' : (cfg.mode === 'model' ? 'model' : kindRoute);
+  if (ctx.route !== cfg.mode) { try { run('UPDATE runs SET config=? WHERE id=?', S({ ...cfg, mode: ctx.route }), runId); } catch {} }
   ctx.acq = ctx.direct ? dAcquire : acquire; ctx.rel = ctx.direct ? dRelease : release;
   ctx.paperId = q1('SELECT paper_id FROM runs WHERE id=?', runId)?.paper_id;
   // 断点续跑：ingest 已完成被跳过时，从 docs 表预加载文档，避免后续节点读到空 ctx.doc
@@ -365,6 +371,73 @@ export function fallbackStaleWaiting() {
   for (const t of rows) { try { n += run("UPDATE agent_tasks SET status='handed_over' WHERE id=? AND status='pending'", t.id).changes; } catch {} }
   if (n) { console.log(`[engine] 无 Agent 会话：${n} 个等待运行交还 provider 继续`); emit('agent', 'task', { handedOver: n }); }
   return { handedOver: n };
+}
+
+// 手动切换运行通道（R5-3）：已存在的运行可随时在 provider（model）/ Agent 之间改派。
+//   · 等待 Agent 且执行器存活：只改 config + 把当前 pending 任务标 handed_over，执行器 1.5s 内感知后沿新通道继续本节点；
+//   · 其余活动运行（排队/执行中/执行器不在的等待）：换代重排，旧执行器按代际静默退出，从当前未完成节点重跑；
+//   · 已结束运行（done/cancelled）：仅记下通道偏好供重试使用。
+export function setRunRoute(runId, route) {
+  if (route !== 'model' && route !== 'agent') throw Object.assign(new Error('通道只能是 model 或 agent'), { status: 400 });
+  const r = q1('SELECT * FROM runs WHERE id=?', runId); if (!r) throw Object.assign(new Error('运行不存在'), { status: 404 });
+  const cfg = J(r.config, {}) || {}; cfg.mode = route; cfg.forced = route;
+  if (r.status === 'done' || r.status === 'cancelled') { run('UPDATE runs SET config=? WHERE id=?', S(cfg), runId); return runSummary(q1('SELECT * FROM runs WHERE id=?', runId)); }
+  if (r.status === 'waiting_agent' && route === 'model' && live.has(runId)) {
+    run('UPDATE runs SET config=? WHERE id=?', S(cfg), runId);
+    run("UPDATE agent_tasks SET status='handed_over' WHERE run_id=? AND status='pending'", runId);
+    run('INSERT INTO events(run_id,ts,type,data) VALUES(?,?,?,?)', runId, now(), 'log', S({ msg: '手动切换通道：交还 provider 继续本节点与后续节点' }));
+    return runSummary(q1('SELECT * FROM runs WHERE id=?', runId));
+  }
+  run('UPDATE runs SET config=?, generation=? WHERE id=?', S(cfg), (r.generation || 0) + 1, runId);
+  run("UPDATE nodes SET status='idle', progress=NULL, error=NULL WHERE run_id=? AND status IN ('running','waiting_agent')", runId);
+  // 等待 Agent 的运行切回模型：语义上是「交还给模型」，把待领取任务标 handed_over（而非 cancelled），便于审计与回收判断
+  if (r.status === 'waiting_agent' && route === 'model') run("UPDATE agent_tasks SET status='handed_over' WHERE run_id=? AND status='pending'", runId);
+  else run("UPDATE agent_tasks SET status='cancelled' WHERE run_id=? AND status='pending'", runId);
+  setRun(runId, { status: 'queued', finished_at: null });
+  const p = q1('SELECT paper_id FROM runs WHERE id=?', runId); if (p?.paper_id) run("UPDATE papers SET status='queued' WHERE id=? AND status IN ('new','queued','reading')", p.paper_id);
+  inflight.delete(runId); dinflight.delete(runId); parked.delete(runId); scheduled.delete(runId);
+  enqueue(runId, runIsDirect(q1('SELECT * FROM runs WHERE id=?', runId)));
+  return runSummary(q1('SELECT * FROM runs WHERE id=?', runId));
+}
+
+// 孤儿等待运行回收（R5-3）：DB 里 status='waiting_agent' 但本进程已无存活执行器（live 为空，如重启前遗留、
+// 或在途/并发名额排队中丢失唤醒）。它们的任务可能已被 handed_over 却无人推进 —— 不回收就永远卡在「等待 Agent」。
+//   · 当前节点任务已 handed_over 且不是强制 Agent → 配置切到 model（强制 model），按 provider 通道重启当前节点；
+//   · 强制 Agent 或任务仍未结束 → 保持原通道重启当前节点，由新执行器重新生成任务等待接管。
+export function recoverOrphanWaiting() {
+  const rows = q("SELECT * FROM runs WHERE status='waiting_agent'");
+  let n = 0, toModel = 0;
+  for (const r of rows) {
+    if (live.has(r.id) || inflight.has(r.id) || dinflight.has(r.id) || scheduled.has(r.id)) continue;
+    const cfg = J(r.config, {}) || {};
+    const task = q1('SELECT status FROM agent_tasks WHERE run_id=? AND node_key=? ORDER BY created_at DESC LIMIT 1', r.id, r.current);
+    if (task?.status === 'handed_over' && cfg.forced !== 'agent') { cfg.mode = 'model'; cfg.forced = 'model'; toModel++; }
+    run('UPDATE runs SET config=?, generation=? WHERE id=?', S(cfg), (r.generation || 0) + 1, r.id);
+    run("UPDATE nodes SET status='idle', progress=NULL, error=NULL WHERE run_id=? AND status IN ('running','waiting_agent')", r.id);
+    run("UPDATE agent_tasks SET status='cancelled' WHERE run_id=? AND status='pending'", r.id);
+    setRun(r.id, { status: 'queued', finished_at: null });
+    parked.delete(r.id);
+    enqueue(r.id, runIsDirect(q1('SELECT * FROM runs WHERE id=?', r.id)));
+    n++;
+  }
+  if (n) { console.log(`[engine] 回收孤儿等待运行 ${n} 个（其中转 provider ${toModel} 个）`); emit('agent', 'task', { recovered: n, toModel }); }
+  return { recovered: n, toModel };
+}
+
+// 清理超时未认领的 pending 任务（R5-3）：解决「每天更新都积压大量待 Agent 认领任务」。
+//   · 无 run 的独立任务（digest / judge / qa / event 核查）→ cancelled（后续 digest/judge 由模型路由重新产出）；
+//   · 绑定运行的任务 → handed_over，并由 recoverOrphanWaiting 把对应等待运行推走（强制 Agent 的仍保留等待）。
+export function cleanupPendingAgentTasks({ olderThanHours, all = false } = {}) {
+  const ttl = olderThanHours != null && Number.isFinite(+olderThanHours) && +olderThanHours > 0 ? +olderThanHours : Math.max(1, +getSetting('agent.taskTtlHours', 24) || 24);
+  const cut = new Date(Date.now() - ttl * 3600e3).toISOString();
+  const rows = all ? q("SELECT id, run_id FROM agent_tasks WHERE status='pending'") : q("SELECT id, run_id FROM agent_tasks WHERE status='pending' AND created_at < ?", cut);
+  let cancelled = 0, handedOver = 0;
+  for (const t of rows) {
+    if (t.run_id) handedOver += run("UPDATE agent_tasks SET status='handed_over' WHERE id=? AND status='pending'", t.id).changes;
+    else cancelled += run("UPDATE agent_tasks SET status='cancelled' WHERE id=? AND status='pending'", t.id).changes;
+  }
+  const rec = recoverOrphanWaiting();
+  return { ok: true, ttlHours: ttl, cancelled, handedOver, ...rec };
 }
 
 // 跳过节点（台账 F-03）：先把 generation +1 停掉旧执行器（其等待/在途调用一律失效、不得再回写），

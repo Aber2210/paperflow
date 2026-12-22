@@ -89,7 +89,13 @@ export function parseOpenReview(data) {
 }
 
 // ---------- 网络抓取 ----------
-const j = (url) => fetchJson(url, { headers: { 'User-Agent': UA, Accept: 'application/json' } }, 20000);
+// 上游反爬/限流页（如 DBLP 的 Anubis 挑战返回 202 HTML）会被 fetchJson 解析成 null：显式抛错进入单源 errors[]，
+// 而不是静默当作「无结果」，便于 enrich 与 live 测试如实区分「源不可达」与「查无此文」。
+const j = async (url) => {
+  const d = await fetchJson(url, { headers: { 'User-Agent': UA, Accept: 'application/json' } }, 20000);
+  if (d == null || typeof d !== 'object') throw new Error('非 JSON 响应（上游反爬/限流或返回 HTML）');
+  return d;
+};
 
 export async function crossrefByDoi(doi) {
   const d = await j(`https://api.crossref.org/works/${encodeURIComponent(doi)}`);

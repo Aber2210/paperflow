@@ -86,7 +86,21 @@ export async function chat(provider, model, o) {
     if (wantsStream) body.stream_options = { include_usage: true };
   }
   const t0 = Date.now();
-  const send = async (b, stream, softened = false) => {
+  // 推理型模型可能把 max_tokens 全耗在 reasoning_content 上导致 content 为空（finish_reason=length）：
+  // 例如 qa/relate 节点 maxTokens=3000 时 Sensenova 三个模型全链返回空内容 → 被当作全链失败转 Agent。
+  // 这里在同一次 chat() 内把输出预算加倍（至少 +8192，封顶模型 max_output 或 65536）重试一次，仍空才报错让降级链换模型。
+  const bumpBudget = (b) => {
+    const hard = cap || 65536;
+    const curOf = (x) => x.max_tokens ?? x.max_completion_tokens ?? x.generationConfig?.maxOutputTokens ?? 0;
+    const cur = +curOf(b) || 0;
+    const next = Math.min(hard, Math.max(cur * 2, cur + 8192));
+    if (!(next > cur)) return null;
+    if (b.max_tokens != null) return { ...b, max_tokens: next };
+    if (b.max_completion_tokens != null) return { ...b, max_completion_tokens: next };
+    if (b.generationConfig?.maxOutputTokens != null) return { ...b, generationConfig: { ...b.generationConfig, maxOutputTokens: next } };
+    return null;
+  };
+  const send = async (b, stream, softened = false, bumped = false) => {
     const ctl = new AbortController(); const timer = setTimeout(() => ctl.abort(), (o.timeout || 120) * 1000);
     try {
       const res = await fetch(url, { method: 'POST', headers, body: JSON.stringify(b), signal: ctl.signal });
@@ -119,7 +133,11 @@ export async function chat(provider, model, o) {
             try { const j = JSON.parse(d); const delta = j.choices?.[0]?.delta?.content; if (delta) { text += delta; o.onDelta?.(delta); } if (j.usage) usage = j.usage; } catch {}
           }
         }
-        if (!text.trim()) throw new Error('模型流式返回空内容（可能全部预算耗在 reasoning 上）');
+        if (!text.trim()) {
+          const nb = bumped ? null : bumpBudget(b);
+          if (nb) return send(nb, stream, softened, true);
+          throw new Error('模型流式返回空内容（可能全部预算耗在 reasoning 上）');
+        }
         return { text, usage };
       }
       const d = await res.json();
@@ -132,6 +150,8 @@ export async function chat(provider, model, o) {
       if (!text.trim()) {
         const ch = d.choices?.[0] || {}; const reason = ch.finish_reason || d.candidates?.[0]?.finishReason || 'unknown';
         const thought = ch.message?.reasoning_content || ch.message?.reasoning || '';
+        // finish_reason=length 说明输出预算被 reasoning 吃光：先在同模型上加大预算重试一次（bumped 防循环）
+        if (reason === 'length' && !bumped) { const nb = bumpBudget(b); if (nb) return send(nb, stream, softened, true); }
         throw new Error(`模型返回空内容（finish_reason=${reason}${thought ? '，reasoning 占用 ' + thought.length + ' 字符' : ''}）`);
       }
       return { text, usage: d.usage };

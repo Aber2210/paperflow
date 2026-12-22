@@ -3,6 +3,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import { ROOT, DATA_DIR, q1 } from './db.mjs';
+import { mathDir } from './mathuniverse.mjs';
 import { seedEvents } from './tracker/events.mjs';
 import { router } from './api.mjs';
 import { json } from './http.mjs';
@@ -22,6 +23,9 @@ const dist = path.join(ROOT, 'web', 'dist');
 // 因此 script-src 'self' 不会破坏功能，却能拦住注入的内联事件处理器（onerror 等）——XSS 从「可接管本机」降为「排版错乱」。
 // 见问题台账 S-01：这是 DOMPurify 落地前的第一道封堵。
 const CSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; worker-src 'self' blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
+// MathUniverse 展示页（R5-4）是自包含的静态单页：内嵌 <script>/<style>（db-data + 渲染逻辑）、外链 KaTeX CSS 与字体；
+// 仅在 /math-universe/* 生效，不放松 PaperFlow 自身前端的 CSP（那里仍 script-src 'self'）。
+const MATH_CSP = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net https://fonts.googleapis.com; font-src 'self' data: https://fonts.gstatic.com https://cdn.jsdelivr.net; img-src 'self' data: blob: https:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
 // 本机服务无鉴权，浏览器侧的跨站请求是唯一可达的攻击面。Sec-Fetch-Site 由浏览器强制写入、脚本改不了；
 // curl / agent-bridge 不带该头，因此不受影响。
 const CROSS_SITE = (sf) => sf === 'cross-site' || sf === 'same-site';
@@ -55,6 +59,21 @@ async function handler(req, res) {
     return m.handler(req, res, m.params, Object.fromEntries(url.searchParams));
   }
   if (req.method !== 'GET') return json(res, 405, { error: 'method not allowed' });
+  // MathUniverse 展示目录（R5-4）：由 syncMathUniverse 从数据库单源生成的 main.html + materials/<paper_id>.html
+  if (pathname === '/math-universe' || pathname === '/math-universe/') { res.writeHead(302, { Location: '/math-universe/main.html' }); return res.end(); }
+  if (pathname.startsWith('/math-universe/')) {
+    res.setHeader('Content-Security-Policy', MATH_CSP);
+    const base = mathDir();
+    const file = path.resolve(base, pathname.slice('/math-universe/'.length));
+    const rel = path.relative(base, file);
+    if (!rel || rel.startsWith('..') || path.isAbsolute(rel) || !fs.existsSync(file) || fs.statSync(file).isDirectory()) return json(res, 404, { error: '展示文件不存在：请先在设置 → MathUniverse 展示中执行一次同步' });
+    const ext = path.extname(file);
+    res.writeHead(200, { 'Content-Type': MIME[ext] || 'application/octet-stream', 'Cache-Control': 'no-store' });
+    const rs2 = fs.createReadStream(file);
+    rs2.on('error', () => { if (!res.headersSent) json(res, 500, { error: '文件读取失败' }); else res.destroy(); });
+    res.on('close', () => rs2.destroy());
+    return rs2.pipe(res);
+  }
   if (!fs.existsSync(path.join(dist, 'index.html'))) { res.writeHead(200, { 'Content-Type': MIME['.html'] }); return res.end('<!doctype html><meta charset="utf-8"><title>PaperFlow</title><body style="font-family:sans-serif;padding:40px"><h1>PaperFlow</h1><p>前端尚未构建。请在项目目录运行 <code>npm run build</code>（开发模式：<code>npm run dev</code>）。</p></body>'); }
   let file = path.join(dist, pathname === '/' ? 'index.html' : pathname);
   // 路径越界：此前只判断 file.startsWith(dist) 无分隔符，dist 同级前缀目录（dist-x/…）可绕过（台账 BL-24）。

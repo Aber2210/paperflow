@@ -8,12 +8,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { router } from '../server/api.mjs';
-import { db, run } from '../server/db.mjs';
+import { db, run, q1, setSetting, getSetting } from '../server/db.mjs';
 import { embed, cosine } from '../server/search.mjs';
 import { parseCrossref, parseSemanticScholar, parsePubMedSummary, parseDblp, parseOpenReview } from '../server/tracker/metasources.mjs';
 import { handleRpc, TOOLS } from '../scripts/mcp-server.mjs';
 import { normalizePricing, priceFor, costOf, budgetCheck } from '../server/llm/pricing.mjs';
-import { llmCall, budgetStatus, pricingNow } from '../server/llm/index.mjs';
+import { llmCall, budgetStatus, pricingNow, routeFor, clearAgentPresence } from '../server/llm/index.mjs';
+import { setRunRoute, recoverOrphanWaiting, cleanupPendingAgentTasks } from '../server/pipeline/engine.mjs';
+import { syncMathUniverse, injectIntoMainHtml, buildAiProgress } from '../server/mathuniverse.mjs';
 import { risOne, zoteroJson, exportPaper } from '../server/export/index.mjs';
 import { Readable } from 'node:stream';
 
@@ -41,10 +43,10 @@ after(() => {
   try { fs.rmSync(TEST_TMP_BASE, { recursive: true, force: true }); } catch {}
 });
 
-test('routes: 声明的全部路由均已注册且样例路径可匹配（契约计数 87）', () => {
+test('routes: 声明的全部路由均已注册且样例路径可匹配（契约计数 91）', () => {
   assert.ok(decls.length > 0, '未能从 server/api.mjs 解析出路由声明');
   assert.equal(router.routes.length, decls.length, 'Router 注册数量应与 api.mjs 声明一致');
-  assert.equal(decls.length, 87, '路由契约计数变化：请更新本断言并确认新路由有测试/文档覆盖');
+  assert.equal(decls.length, 91, '路由契约计数变化：请更新本断言并确认新路由有测试/文档覆盖');
   const seen = new Set();
   for (const { method, pattern } of decls) {
     const { keys, re } = build(pattern);
@@ -309,4 +311,110 @@ test('routes: 成本预算熔断（llmCall 拒绝调用）/ 设置可写 / 用�
   assert.equal(u.json.budget.blocked, false);
   assert.equal(u.json.budget.dailyLimitUsd, 0);
   assert.equal(u.json.pricing.default.in, 0);
+});
+
+test('routes: 路由默认策略（有模型走 provider）+ 运行中切通道 + 孤儿/过期任务回收（R5-3）', async () => {
+  clearAgentPresence(); setSetting('tracker.agentOnly', false);
+  assert.equal(routeFor('tracker'), 'agent', '无模型时回落 Agent');
+  run("INSERT INTO providers(id,name,protocol,base_url,api_key,enabled,extra,sort,created_at) VALUES(?,?,?,?,?,?,?,?,?)", 'pv_r5', 'r5', 'openai', 'http://127.0.0.1:1/v1', '', 1, '{}', 0, new Date().toISOString());
+  run("INSERT INTO models(provider_id,id,label,tier,enabled,context_window,max_output) VALUES(?,?,?,?,?,?,?)", 'pv_r5', 'm-r5', 'm-r5', 'low', 1, 128000, 6000);
+  try {
+    assert.equal(routeFor('tracker'), 'model', '有模型默认走 provider（tracker 类不再默认推给 Agent）');
+    assert.equal(routeFor('manual'), 'model');
+    setSetting('tracker.agentOnly', true);
+    assert.equal(routeFor('tracker'), 'agent', '显式强制 Agent 时仍走 Agent');
+    setSetting('tracker.agentOnly', false);
+  } finally {
+    run('DELETE FROM models WHERE provider_id=?', 'pv_r5'); run('DELETE FROM providers WHERE id=?', 'pv_r5'); setSetting('tracker.agentOnly', false);
+  }
+  const nowIso = new Date().toISOString();
+  run("INSERT INTO papers(id,source,kind,title,status,collections,tags,sources,meta,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)", 'p_r5', 'manual', 'paper', 'R5 probe paper', 'new', '["inbox"]', '[]', '["manual"]', '{}', nowIso, nowIso);
+  // 切通道：非法值 400 / 不存在 404 / 已完成运行只更新配置
+  run("INSERT INTO runs(id,paper_id,kind,status,progress,current,trigger,config,stats,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)", 'run_r5_done', 'p_r5', 'manual', 'done', 1, null, 'manual', JSON.stringify({ lane: 'direct', mode: 'model' }), '{}', nowIso);
+  const bad = await call('POST', '/api/runs/run_r5_done/route', { route: 'nope' });
+  assert.equal(bad.status, 400); assert.match(bad.json.error, /通道只能是/);
+  const miss = await call('POST', '/api/runs/__no_such_run__/route', { route: 'agent' });
+  assert.equal(miss.status, 404);
+  const okr = await call('POST', '/api/runs/run_r5_done/route', { route: 'agent' });
+  assert.equal(okr.status, 200);
+  const doneCfg = JSON.parse(q1('SELECT config FROM runs WHERE id=?', 'run_r5_done').config);
+  assert.equal(doneCfg.mode, 'agent'); assert.equal(doneCfg.forced, 'agent');
+  // waiting_agent 运行切回 model：pending 任务交还、运行退出等待态
+  run("INSERT INTO runs(id,paper_id,kind,status,progress,current,trigger,config,stats,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)", 'run_r5_wait', 'p_r5', 'manual', 'waiting_agent', 0.2, 'block01', 'manual', JSON.stringify({ lane: 'direct', mode: 'agent' }), '{}', nowIso);
+  run("INSERT INTO nodes(run_id,key,title,idx,status) VALUES(?,?,?,?,?)", 'run_r5_wait', 'block01', 'Block 01', 0, 'waiting_agent');
+  run("INSERT INTO agent_tasks(id,run_id,paper_id,node_key,title,instruction,status,est_tokens,created_at) VALUES(?,?,?,?,?,?,?,?,?)", 'at_r5_wait', 'run_r5_wait', 'p_r5', 'block01', 'block01', 'do it', 'pending', 10, nowIso);
+  const rt = await call('POST', '/api/runs/run_r5_wait/route', { route: 'model' });
+  assert.equal(rt.status, 200);
+  assert.equal(q1("SELECT status FROM agent_tasks WHERE id='at_r5_wait'").status, 'handed_over');
+  const wcfg = JSON.parse(q1('SELECT config FROM runs WHERE id=?', 'run_r5_wait').config);
+  assert.equal(wcfg.mode, 'model'); assert.equal(wcfg.forced, 'model');
+  for (let i = 0; i < 60; i++) { const st = q1('SELECT status FROM runs WHERE id=?', 'run_r5_wait').status; if (st !== 'queued' && st !== 'running' && st !== 'waiting_agent') break; await new Promise(r => setTimeout(r, 50)); }
+  assert.notEqual(q1('SELECT status FROM runs WHERE id=?', 'run_r5_wait').status, 'waiting_agent', '切回模型后不应永远停在 waiting_agent');
+  // 孤儿等待运行（无 live 执行器 + handed_over 最新任务）回收为 model；过期 pending 清理
+  run("INSERT INTO runs(id,paper_id,kind,status,progress,current,trigger,config,stats,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)", 'run_r5_orphan', 'p_r5', 'manual', 'waiting_agent', 0.1, 'block01', 'manual', JSON.stringify({ lane: 'direct', mode: 'agent' }), '{}', nowIso);
+  run("INSERT INTO agent_tasks(id,run_id,paper_id,node_key,title,instruction,status,est_tokens,created_at) VALUES(?,?,?,?,?,?,?,?,?)", 'at_r5_orphan', 'run_r5_orphan', 'p_r5', 'block01', 'block01', 'do it', 'handed_over', 10, '2026-01-01T00:00:00.000Z');
+  run("INSERT INTO agent_tasks(id,paper_id,node_key,title,instruction,status,est_tokens,created_at) VALUES(?,?,?,?,?,?,?,?)", 'at_r5_old_free', 'p_r5', 'digest', 'digest', 'old', 'pending', 10, '2026-01-01T00:00:00.000Z');
+  run("INSERT INTO agent_tasks(id,paper_id,node_key,title,instruction,status,est_tokens,created_at) VALUES(?,?,?,?,?,?,?,?)", 'at_r5_fresh', 'p_r5', 'digest', 'digest', 'new', 'pending', 10, nowIso);
+  const rec = recoverOrphanWaiting();
+  assert.ok(rec.recovered >= 1, '应回收到孤儿等待运行');
+  const ocfg = JSON.parse(q1('SELECT config FROM runs WHERE id=?', 'run_r5_orphan').config);
+  assert.equal(ocfg.mode, 'model'); assert.equal(ocfg.forced, 'model');
+  const cl = cleanupPendingAgentTasks({ olderThanHours: 24 });
+  assert.ok(cl.cancelled >= 1);
+  assert.equal(q1("SELECT status FROM agent_tasks WHERE id='at_r5_old_free'").status, 'cancelled');
+  assert.equal(q1("SELECT status FROM agent_tasks WHERE id='at_r5_fresh'").status, 'pending');
+  for (let i = 0; i < 60; i++) { const st = q1('SELECT status FROM runs WHERE id=?', 'run_r5_orphan').status; if (st !== 'queued' && st !== 'running' && st !== 'waiting_agent') break; await new Promise(r => setTimeout(r, 50)); }
+  assert.notEqual(q1('SELECT status FROM runs WHERE id=?', 'run_r5_orphan').status, 'waiting_agent', '孤儿运行应被重新入队并离开等待态');
+  run("UPDATE agent_tasks SET status='cancelled' WHERE status='pending'");
+  // 直接调用 setRunRoute 的返回值也应带运行摘要
+  const direct = setRunRoute('run_r5_done', 'model');
+  assert.equal(direct.id, 'run_r5_done'); assert.equal(direct.mode, 'model');
+});
+
+test('routes: MathUniverse 单源同步（DB → main.html db-data + materials，清理残留，设置触发同步）（R5-4）', async () => {
+  const dir = path.join(TEST_TMP_BASE, 'mathu');
+  fs.rmSync(dir, { recursive: true, force: true });
+  fs.mkdirSync(path.join(dir, 'materials'), { recursive: true });
+  const baseHtml = '<!doctype html><html><head><script type="application/json" id="db-data">' + JSON.stringify({ branches: [{ id: 'b1' }], millennium: [{ id: 'm1' }], verifyLinks: [{ id: 'v1' }], meta: { statusDate: 'old', generatedAt: 'old', counts: {} } }) + '</script></head><body><script>console.log("inline")</script></body></html>';
+  fs.writeFileSync(path.join(dir, 'main.html'), baseHtml);
+  fs.writeFileSync(path.join(dir, 'overrides.json'), JSON.stringify({ featured: ['ev_r5_a'], fields: { ev_r5_a: { name: 'R5 测试前沿', status: 'verified' } } }));
+  fs.writeFileSync(path.join(dir, 'materials', 'stale.html'), 'old');
+  fs.writeFileSync(path.join(dir, 'ai-progress.json'), '{}');
+  const nowIso = new Date().toISOString();
+  run("INSERT INTO papers(id,source,title,title_zh,authors,year,venue,abstract,status,reading,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+    'p_r5_mat', 'tracker', 'Formal proof of R5 probe theorem', 'R5 测试定理形式化证明', JSON.stringify(['A. Author']), 2026, 'arXiv', 'We formalize a probe theorem.', 'read', JSON.stringify({ markdown: '# 精读\n\n正文 **加粗**', one_line: '形式化了 R5 探针定理' }), nowIso, nowIso);
+  run("INSERT INTO briefs(paper_id,one_line,points,why,caveats,tags,data,via,reviewer,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+    'p_r5_mat', '速读一句话', JSON.stringify(['要点一']), '值得关注', '', JSON.stringify(['测试']), '{}', 'agent', 'model', nowIso, nowIso);
+  run("INSERT INTO tracker_events(id,stage,sort,problem,lead,ai,date,status,gap,verification,channel,sources,paper_ids,milestones,checked_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+    'ev_r5_a', 'verified', 1, 'R5 测试问题（探针）', '实验室甲', '甲 × 乙', '2026-12-20', '已形式化', '缺正文', 'certified', 'arXiv', JSON.stringify([{ label: 'arXiv', url: 'https://arxiv.org/abs/2612.00001', kind: 'primary' }]), JSON.stringify(['p_r5_mat']), JSON.stringify([{ date: '2026-12-20', kind: 'claim', label: '公布形式化结果：R5 探针定理' }, { date: '2026-12-21', kind: 'verify', label: 'Lean 核验通过' }]), '2026-12-21T08:00:00.000Z', nowIso, nowIso);
+  const first = syncMathUniverse({ dir, manual: true });
+  assert.equal(first.ok, true);
+  assert.equal(first.changed, true);
+  assert.equal(first.pages, 1);
+  assert.equal(first.pruned, 1);
+  assert.equal(first.removedJson, true);
+  assert.equal(fs.existsSync(path.join(dir, 'ai-progress.json')), false);
+  assert.equal(fs.existsSync(path.join(dir, 'materials', 'stale.html')), false);
+  assert.equal(fs.existsSync(path.join(dir, 'materials', 'p_r5_mat.html')), true);
+  const pageHtml = fs.readFileSync(path.join(dir, 'materials', 'p_r5_mat.html'), 'utf8');
+  assert.ok(pageHtml.includes('R5 测试定理形式化证明') && pageHtml.includes('速读一句话') && pageHtml.includes('<strong>加粗</strong>'));
+  const db2 = JSON.parse(/<script type="application\/json" id="db-data">([\s\S]*?)<\/script>/.exec(fs.readFileSync(path.join(dir, 'main.html'), 'utf8'))[1]);
+  assert.equal(db2.aiFrontier.length, 1); assert.equal(db2.aiFrontier[0].name, 'R5 测试前沿');
+  assert.equal(db2.materials.length, 1); assert.equal(db2.materials[0].href, 'materials/p_r5_mat.html');
+  assert.ok(db2.aiTimeline.length >= 2 && db2.claimLog.length >= 2);
+  assert.equal(db2.branches.length, 1, '原有键应保留');
+  const second = syncMathUniverse({ dir, manual: true });
+  assert.equal(second.changed, false); assert.equal(second.pages, 0); assert.equal(second.pruned, 0); assert.equal(second.removedJson, false);
+  // 凭据防线：导出数据含疑似 token 时拒绝注入
+  assert.throws(() => injectIntoMainHtml(baseHtml, { ...buildAiProgress({ dir }).payload, frontier: [{ x: 'gho_abcdefghijklmnop' }] }), /疑似包含密钥/);
+  // 接口：设置目录触发同步；状态 / 手动强制同步
+  const saved = await call('PUT', '/api/settings', { 'mathuniverse.dir': dir });
+  assert.equal(saved.status, 200);
+  assert.equal(saved.json._sync?.ok, true); assert.equal(saved.json._sync?.dir, dir);
+  assert.equal(getSetting('mathuniverse.dir', ''), dir);
+  const st = await call('GET', '/api/mathuniverse/status');
+  assert.equal(st.status, 200); assert.equal(st.json.main, true); assert.equal(st.json.url, '/math-universe/main.html'); assert.equal(st.json.overrides, 'overrides.json');
+  const sy = await call('POST', '/api/mathuniverse/sync', { force: true });
+  assert.equal(sy.status, 200); assert.equal(sy.json.ok, true); assert.equal(sy.json.pages, 1);
+  setSetting('mathuniverse.dir', '');
 });

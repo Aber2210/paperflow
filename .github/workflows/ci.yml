@@ -52,6 +52,61 @@ jobs:
           path: tests/out
           if-no-files-found: warn
 
+  docker:
+    name: docker (build + compose + smoke)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Verify web/dist matches sources
+        run: |
+          npm run build
+          git diff --exit-code -- web/dist || { echo 'web/dist 与源码构建结果不一致：请本地 npm run build 后提交'; git status --short web/dist; exit 1; }
+
+      - name: Docker build
+        run: docker build -t paperflow:ci .
+
+      - name: Docker compose config check
+        run: docker compose config -q
+
+      - name: Container smoke test
+        run: |
+          set -euo pipefail
+          docker run -d --name pf-ci -p 127.0.0.1:13000:3000 paperflow:ci
+          ok=0
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:13000/api/health -o /tmp/health.json 2>/dev/null; then ok=1; break; fi
+            sleep 0.5
+          done
+          if [ "$ok" != "1" ]; then docker logs pf-ci; echo 'health check failed'; exit 1; fi
+          cat /tmp/health.json; echo
+          node -e "const h=require('/tmp/health.json'); if(h.ok!==true||h.name!=='PaperFlow'){console.error('bad health',h);process.exit(1)}"
+          curl -fsS http://127.0.0.1:13000/ | grep -q '<div id="root">'
+          curl -fsS 'http://127.0.0.1:13000/api/search?q=probe' | node -e "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>{const j=JSON.parse(s);if(!Array.isArray(j.items))process.exit(1);console.log('search total',j.total)})"
+          curl -fsS http://127.0.0.1:13000/api/mathuniverse/status | node -e "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>{const j=JSON.parse(s);if(j.url!=='/math-universe/main.html'||typeof j.main!=='boolean')process.exit(1);console.log('mathuniverse',j.url,'main',j.main)})"
+          curl -fsS -X POST http://127.0.0.1:13000/api/search/reindex | node -e "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>{const j=JSON.parse(s);if(j.ok!==true)process.exit(1)})"
+          curl -fsS -X POST http://127.0.0.1:13000/api/agent/cleanup -H 'Content-Type: application/json' -d '{}' | node -e "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>{const j=JSON.parse(s);if(j.ok!==true)process.exit(1);console.log('cleanup ok',j.cancelled,j.recovered)})"
+          code=$(curl -sS -o /tmp/route.json -w '%{http_code}' -X POST http://127.0.0.1:13000/api/runs/__probe__/route -H 'Content-Type: application/json' -d '{"route":"model"}')
+          test "$code" = "404"
+          echo "container smoke ok"
+
+      - name: Container logs (on failure)
+        if: failure()
+        run: docker logs pf-ci || true
+
+      - name: Cleanup container
+        if: always()
+        run: docker rm -f pf-ci || true
+
   live:
     name: live (${{ matrix.os }})
     if: github.event_name == 'workflow_dispatch' || github.event_name == 'push'
@@ -78,6 +133,9 @@ jobs:
           PF_GH_REPO: ${{ github.repository }}
           PF_OPENALEX_MAILTO: ${{ secrets.PF_OPENALEX_MAILTO }}
         run: node tests/live/live-apis.mjs
+
+      - name: Live metadata sources (Crossref / Semantic Scholar / PubMed / DBLP / OpenReview)
+        run: node tests/live/live-metasources.mjs
 
       - name: Live LLM provider
         env:

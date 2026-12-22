@@ -1,5 +1,5 @@
 // 流水线总览：把「论文 → 18 节点 DAG → 解读产出」这条主线摊开，AI 进展追踪只是喂进来的论文来源之一。
-// 两条通道：直连（外部 provider）与普通（Agent 接管），互不阻塞。
+// 两条队列 lane：直连（手动导入）与普通（追踪器/事件材料等）；每条运行实际走 model 或 agent 通道，运行中可手动切换。
 import React, { useEffect, useMemo, useState } from 'react';
 import { usePoll, post, fmt, ORIGINS } from '../api.js';
 import { nav, useApp } from '../app.jsx';
@@ -10,7 +10,6 @@ import { MiniFlow } from './blocks/MiniFlow.jsx';
 // 折叠组不渲染表格与 18 节点条 → 200 条运行不再一次性挂 3600 个 DOM 节点。
 const GROUPS = [['running', '执行中', true], ['waiting_agent', '等待 Agent', true], ['queued', '排队中', true], ['failed', '失败', true], ['done', '已完成', false], ['cancelled', '已取消', false]];
 const ACTIVE = ['queued', 'running', 'waiting_agent'];
-const LANE = { direct: ['直连 · provider', 'ok'], normal: ['普通 · Agent', 'agent'] };
 const OPEN_KEY = 'pf.pipeline.groups';
 const loadOpen = () => {
   const d = Object.fromEntries(GROUPS.map(([k, , v]) => [k, v]));
@@ -27,15 +26,17 @@ function RunGroup({ k, label, list, total, open, onToggle, act }) {
     </button>
     {open && <div className="fold-b"><Card pad={false}>
       <div className="tbl-wrap"><table className="tbl"><thead><tr><th>论文</th><th>来源</th><th>通道</th><th style={{ minWidth: 260 }}>节点流程</th><th>进度</th><th>用量</th><th>创建</th><th>操作</th></tr></thead><tbody>
-        {list.map(r => { const o = ORIGINS[r.paper?.origin || 'manual'] || ORIGINS.manual; const ln = LANE[r.lane] || LANE.normal; return <tr key={r.id}>
+        {list.map(r => { const o = ORIGINS[r.paper?.origin || 'manual'] || ORIGINS.manual; return <tr key={r.id}>
           <td><span className="paper-t" onClick={() => nav('/run/' + r.id)}>{r.paper?.title || r.paper_id}</span><div className="muted small mono">{r.id}{r.forced ? ` · 强制 ${r.forced}` : ''}</div></td>
           <td><Chip status={o.tone} label={o.short} /></td>
-          <td><Chip status={ln[1]} label={ln[0]} /></td>
+          <td><Chip status={r.mode === 'agent' ? 'agent' : 'ok'} label={r.mode === 'agent' ? 'Agent' : '模型'} /></td>
           <td><MiniFlow nodes={r.nodes} active={r.current} /></td>
           <td style={{ minWidth: 120 }}><Prog value={r.progress} tone={r.status === 'failed' ? 'err' : 'ok'} /><span className="small muted">{Math.round(r.progress * 100)}% · {r.current || '—'}</span></td>
           <td className="small muted">{fmt.k(r.stats?.in)}→{fmt.k(r.stats?.out)}</td>
           <td className="small muted">{fmt.ago(r.created_at)}</td>
-          <td className="nowrap"><Btn sm onClick={() => nav('/run/' + r.id)}>画布</Btn>{ACTIVE.includes(r.status) && <Btn sm ghost className="mt" onClick={() => act(() => post(`/api/runs/${r.id}/cancel`), '已请求取消')}>取消</Btn>}{['failed', 'cancelled', 'waiting_agent'].includes(r.status) && <Btn sm primary className="mt" onClick={() => act(() => post(`/api/runs/${r.id}/retry`), '已重新排队')}>重试</Btn>}</td>
+          <td className="nowrap"><Btn sm onClick={() => nav('/run/' + r.id)}>画布</Btn>{ACTIVE.includes(r.status) && <>{r.mode === 'agent'
+            ? <Btn sm className="mt" onClick={() => act(() => post(`/api/runs/${r.id}/route`, { route: 'model' }), '已切换为模型通道')}>切模型</Btn>
+            : <Btn sm className="mt" onClick={() => act(() => post(`/api/runs/${r.id}/route`, { route: 'agent' }), '已切换为 Agent 通道')}>切 Agent</Btn>}<Btn sm ghost className="mt" onClick={() => act(() => post(`/api/runs/${r.id}/cancel`), '已请求取消')}>取消</Btn></>}{['failed', 'cancelled', 'waiting_agent'].includes(r.status) && <Btn sm primary className="mt" onClick={() => act(() => post(`/api/runs/${r.id}/retry`), '已重新排队')}>重试</Btn>}</td>
         </tr>; })}
       </tbody></table></div>
     </Card></div>}
@@ -77,13 +78,13 @@ export default function Pipeline() {
     </div>
 
     <div className="err mt" style={{ background: 'var(--info-bg)', color: 'var(--info)' }}>
-      <b>解读路由</b>：手动导入的论文走直连通道，由外部 provider 直接解读；其余（追踪器收录、事件台账材料、AI 攻克难题）交给 Agent。<br />
+      <b>解读路由</b>：有启用模型时默认由外部 provider 执行；无模型、Agent 会话租约有效或开启「强制 Agent」时交给 Agent。运行中可在每行「切模型 / 切 Agent」或画布手动切换通道。<br />
       <b>自动精读范围</b>：默认只捞取「AI 攻克开放难题」与「事件台账材料」；三家实验室的普通论文只收录、不主动精读（仅当「自动精读范围」设为全部时才轮到），需要时在论文页或列表里点「手动解读」。
     </div>
 
     <div className="row mt">
       <Select value={f.status} onChange={e => setF({ ...f, status: e.target.value })}><option value="">全部状态</option>{GROUPS.map(([k, l]) => <option key={k} value={k}>{l}</option>)}</Select>
-      <Select value={f.lane} onChange={e => setF({ ...f, lane: e.target.value })}><option value="">全部通道</option><option value="direct">直连 · provider</option><option value="normal">普通 · Agent</option></Select>
+      <Select value={f.lane} onChange={e => setF({ ...f, lane: e.target.value })}><option value="">全部通道</option><option value="direct">直连 · provider 队列</option><option value="normal">普通 · 按路由</option></Select>
       <Select value={f.origin} onChange={e => setF({ ...f, origin: e.target.value })}><option value="">全部来源</option>{Object.entries(ORIGINS).map(([k, o]) => <option key={k} value={k}>{o.label}</option>)}</Select>
       <span className="muted small">共 {shown.length} 条运行（列表仅展示最近 200 条；各状态全库总数见分组标题） · 点击各状态标题可折叠 / 展开</span>
     </div>

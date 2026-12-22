@@ -23,11 +23,11 @@ npm start            # 启动 http://127.0.0.1:3000（端口占用时自动递�
 | `/library` 论文库 | 检索（FTS5）、分面筛选（状态/来源/领域/实验室/分诊）、分类管理、导入（arXiv/DOI 链接、PDF、TeX zip/tar.gz）、批量精读/导出/分类/删除、卡片/表格视图 |
 | `/library/:id` 论文详情 | 11 板块解读 + 页码证据点击跳转 PDF 原文、PDF 阅读器、原文结构、运行历史、关系、追踪信息、编辑、元数据补全、单篇导出（含 RIS / Zotero） |
 | `/search` 检索与问答 | 本地混合检索（FTS5 关键词 + 哈希向量余弦 RRF 融合，可按来源/实验室/领域/状态/分类过滤）、RAG 问答（检索 topK → 模型生成；无模型或失败时回落抽取式摘要；带引用）、重建向量索引 |
-| `/run/:id` 工作流 | React Flow 画布（3 阶段 × 18 节点，SSE 实时状态）、节点详情（产出 / 上下文账本 / 模型与用量）、Agent 接管面板、事件日志、重试/取消/跳过 |
+| `/run/:id` 工作流 | React Flow 画布（3 阶段 × 18 节点，SSE 实时状态）、节点详情（产出 / 上下文账本 / 模型与用量）、Agent 接管面板、事件日志、重试/取消/跳过；流水线列表与画布可对运行中任务手动切换通道（模型 ↔ Agent） |
 | `/tracker` AI 学术追踪 | 「🎯 AI 攻克开放难题」集合仓库通道（OpenAI / Anthropic / DeepMind 在 GitHub 集中发布的成果，标注贡献方式与验证状态）；五路发现源并集 → 三级分诊；时间线、同期交卷（burst）、GitHub 仓库、覆盖审计、精读队列；全量回填 / 每日扫描 |
 | `/graph` 关系图谱 | d3-force 力导向图：语义 / 模型判定相关 / 引用 / 共享标签 / 同期交卷 五类边；默认隐藏无连接的孤立节点（可切换），滚轮缩放 |
 | `/exports` 导出中心 | 单篇 MD / JSON / HTML / DOCX / PPTX / RIS / Zotero（CSL-JSON）；批量 BibTeX / CSV / JSON / RIS / Zotero；全库备份 zip |
-| `/settings` 设置 | Provider（3 协议）/ 自动获取模型 / 档位与降级链、提示词编辑、技能导入与自动拆解、研究背景、流水线参数、成本预算（价格表/日-月上限/用量）、追踪源、Agent 接管面板、数据备份 |
+| `/settings` 设置 | Provider（3 协议）/ 自动获取模型 / 档位与降级链、提示词编辑、技能导入与自动拆解、研究背景、流水线参数、成本预算（价格表/日-月上限/用量）、追踪源、Agent 接管面板（含「清理过期」）、展示同步（MathUniverse 目录/自动同步/立即同步/强制重建）、数据备份 |
 
 ## AI 配置
 
@@ -37,7 +37,11 @@ npm start            # 启动 http://127.0.0.1:3000（端口占用时自动递�
 - **Prompt 与 Skill 管理**：提示词在设置页直接编辑；技能导入 `SKILL.md` 后按标题自动拆解为通用步骤节点（`/api/skills/:id` 返回 workflow）。
 - **无模型 → Agent 接管**：见下。
 
-### Agent 接管（未配置模型时）
+### Agent 接管与通道切换
+
+- **默认路由**：配置了可用模型时，手动导入、追踪器论文、事件材料与每日速读默认由 provider 模型处理；仅当**无可用模型**、**Agent 会话租约有效**（定时任务 / Agent 正在运行）或显式开启 `tracker.agentOnly=true` 时才交给 Agent（速读/评审生成 `digest` / `judge:*` 任务，精读节点生成等待任务）。模型调用输出被截断/流式空内容（推理预算耗尽）时会自动放宽 `max_tokens` 重试一次。
+- **运行中切换通道**：`POST /api/runs/:id/route`（body `{route:'model'|'agent'}`，流水线每行「切模型 / 切 Agent」按钮）；对 `waiting_agent` 切回模型会把 pending 任务标 `handed_over` 并继续本节点与后续节点。
+- **每日积压治理**：调度器与 `POST /api/agent/cleanup`（body 可选 `{olderThanHours, all:true}`）清理超过 `agent.taskTtlHours`（默认 24h）未领取的 pending 任务（无运行 → `cancelled`，绑定运行 → `handed_over`），并回收没有存活执行器的孤儿 `waiting_agent` 运行（转模型或重新入队）；设置页 Agent 面板有「清理过期」按钮。每日速读 `pumpDigest` 在模型模式下直接逐篇调用低档模型写入 `briefs`，不再堆积 Agent 任务。
 
 每个 LLM 节点生成**自包含任务包**（系统指令 + 板块规范 + 按预算编译的材料 + 输出要求），运行进入 `waiting_agent` 并释放并发槽。三种桥接：
 
@@ -63,7 +67,16 @@ HTTP：`POST /api/agent/next`（初版为 GET，兼容保留）、`POST /api/age
 | `paperflow_import_link` | 按 arXiv / DOI / OpenAlex 链接导入（必填 `url`） |
 | `paperflow_export` | 单篇/批量导出（必填 `format` ∈ bibtex/csv/ris/zotero/json，可选 `ids`） |
 
-未知方法返回 `-32601`，无效请求 `-32600`，工具错误以 `isError: true` 返回。
+未知方法返回 `-32601`，无效请求 `-32600`，工具错误以 `isError: true` 返回。公开仓 `p-r5` 探针以真实 stdio 子进程端到端校验 `initialize` / `ping` / `tools/list` / 各 `tools/call` / 未知工具与未知方法。
+
+### MathUniverse 展示同步（单源）
+
+`GET /api/mathuniverse/status`、`POST /api/mathuniverse/sync`（body `{force:true}` 强制重建）；展示页由服务端直接提供：`GET /math-universe/main.html` 与 `/math-universe/materials/<paper_id>.html`（`/math-universe` 302 到主页，该路径 CSP 单独放宽允许内联脚本/样式与 KaTeX 字体 CDN，PaperFlow 自身前端 CSP 不变）。
+
+- **单一数据源**：`server/mathuniverse.mjs` 从当前数据库构建展示负载——`tracker_events`（`stage='verified'`）+ 里程碑 → `db-data` 的 `aiFrontier` / `aiTimeline` / `claimLog` / `materials` / `events` 与 `meta.{statusDate,generatedAt,counts}`；`main.html` 只保留原页面骨架键（`branches` / `millennium` / `verifyLinks` 等），不再维护独立的 `ai-progress.json`（目录中若存在旧文件会被移除）。
+- **materials 同源重建**：按当前精选事件关联的论文集合重建 `materials/<paper_id>.html`（精读 markdown 消毒渲染 + 速读卡片），不在当前集合内的残留页自动清理；内容无变化不写盘（保留原 `generatedAt`），备份写到系统临时目录而非展示目录。
+- **覆盖层**：`math-universe/overrides.json`（或兼容的 `ai-progress.overrides.json`）仅覆盖精选事件顺序与展示措辞（`featured` / `fields` / `timelineAdd`），不改台账事实；凭据防线拒绝含疑似 token/key 的负载。
+- **触发**：`PUT /api/settings` 保存展示相关设置（`profile.*` / `tracker.labs` / `tracker.fields` / `tracker.userResearchFields` / `mathuniverse.dir` / `mathuniverse.autoSync`）后立即同步；调度器每 15s / 每分钟 tick 与设置页「立即同步 / 强制重建」按钮同样调用。`mathuniverse.dir` 可覆盖默认 `math-universe/`；`mathuniverse.autoSync=false` 关闭自动同步（手动仍可）。旧脚本 `scripts/export-ai-progress.mjs` / `scripts/inject-mathuniverse.mjs` 已改为同一同步逻辑的薄封装。
 
 ## 导入
 
@@ -157,7 +170,7 @@ S1–S5 搜的是「**机构署名的论文**」。但 2026 年「AI 攻克开�
 
 ## 容器与桌面运行
 
-- **Docker**：根目录 `Dockerfile`（`node:22-slim`、`npm ci --omit=dev`、`/data` 卷、非 root 无需外部数据库、healthcheck `/api/health`）与 `docker-compose.yml`（`docker compose up -d`，端口仅映射 `127.0.0.1:3000:3000`，数据挂载 `./data:/data`）。容器内设置 `HOST=0.0.0.0` 以便端口映射，但 compose 只绑定回环地址，Host 白名单仍生效。
+- **Docker**：根目录 `Dockerfile`（`node:22-slim`、`npm ci --omit=dev`、`/data` 卷、非 root 无需外部数据库、healthcheck `/api/health`）与 `docker-compose.yml`（`docker compose up -d`，端口仅映射 `127.0.0.1:3000:3000`，数据挂载 `./data:/data`）。容器内设置 `HOST=0.0.0.0` 以便端口映射，但 compose 只绑定回环地址，Host 白名单仍生效。公开仓 GitHub Actions `ci.yml` 的 `docker` job 构建镜像、校验 `docker compose config` 并启动容器做 HTTP 冒烟（`/api/health`、`/`、`/api/search?q=…`、`/api/mathuniverse/status`、`/api/search/reindex`、`/api/agent/cleanup`、切通道 404），本机无 docker 时以该 job 为实测依据。
 - **桌面启动器**：`npm run desktop`（`node scripts/desktop.mjs`，`--no-open` 只起服务、`--check` 自检）——若本机 3100（或 `PAPERFLOW_DESKTOP_PORT`）无健康服务则以隔离数据目录启动 `server/index.mjs`，再用 Edge/Chrome `--app` 打开独立窗口（临时用户目录），浏览器退出即结束服务。
 - **便携包**：`npm run package:desktop`（`node scripts/package-desktop.mjs`）生成 `dist-desktop/paperflow-portable-<version>.zip`（server、web/dist、scripts、`PaperFlow.cmd` / `PaperFlow.sh`、`DESKTOP.md` 等），解压后首次运行 `PaperFlow.cmd`/`PaperFlow.sh` 会执行 `npm ci --omit=dev` 并启动桌面启动器。本机无 docker 时容器文件仅做静态/语法校验，镜像构建需在有 Docker 的环境验证。
 
@@ -174,12 +187,14 @@ S1–S5 搜的是「**机构署名的论文**」。但 2026 年「AI 攻克开�
 | `scripts/shots.mjs` | 无头 Edge (CDP) 逐页截图 + 控制台错误收集 |
 | `scripts/tex-check.mjs` | TeX 解析自检（摘要、数学符号、交叉引用） |
 | `scripts/peek.mjs` | 打印任意 API 响应结构 |
+| `scripts/export-ai-progress.mjs` | 兼容入口：触发 MathUniverse 单源同步（`buildAiProgress` / `syncMathUniverse` 薄封装） |
+| `scripts/inject-mathuniverse.mjs` | 兼容入口：把台账同步进 `main.html` 内嵌 db-data + materials（同 `POST /api/mathuniverse/sync`） |
 
 ## 边界与限制
 
 - **本机单用户、无登录鉴权**：服务默认只监听 `127.0.0.1`（容器场景可用 `HOST` 覆盖，但 `docker-compose.yml` 只做回环端口映射），依赖 Host 白名单（防 DNS rebinding）、跨站 `Sec-Fetch-Site`/`Origin` 校验与 CSP；不要暴露到公网，也不要多人共用。
 - **备份是显式手动操作**：全库备份只在点击「下载全库备份」或请求 `GET /api/backup` 时生成（独立 worker 进程打包 + `paperflow.sqlite` 快照 + 凭据脱敏），系统不做定时备份；恢复按 zip 内 `RESTORE.md` / `restore.mjs` 执行。
-- **Agent 模式需外部领取**：未配置可用模型时，运行停在 `waiting_agent`，需由 `scripts/agent-bridge.mjs`、`POST /api/agent/next` 或界面提交结果推进；没有外部 Agent 时不会自动完成精读。
+- **Agent 模式需外部领取**：未配置可用模型、开启 `tracker.agentOnly=true` 或 Agent 会话租约有效时，运行停在 `waiting_agent`，需由 `scripts/agent-bridge.mjs`、`POST /api/agent/next` 或界面提交结果推进；没有外部 Agent 时不会自动完成精读。可在流水线对单个运行手动切回模型通道，或调用 `POST /api/agent/cleanup` 清理过期待认领任务并回收孤儿等待运行。
 - **PDF 仅解析文本层（无 OCR）**：扫描件、纯图片 PDF 没有可提取文本，无法精读；请先转成带文本层的 PDF，或提供 TeX / 文本来源。
 - **OpenAlex 匿名仅首页**：未填 API Key 时每个查询只能取第 1 页（游标翻页从第 2 页起返回 401「API key required for cursor paging」）；全量历史回填需在设置中填写免费 `tracker.openalexKey`，否则只覆盖首页并在覆盖审计页如实标注。
 - **硬件 GPU 渲染未实测**：关系图谱使用 Canvas 2D + DOM 节点，无头 / 虚拟显示环境走软件渲染与降级路径（帧耗时降级阈值）；硬件 GPU 下的性能数据尚未验证。
@@ -187,7 +202,7 @@ S1–S5 搜的是「**机构署名的论文**」。但 2026 年「AI 攻克开�
 
 ### 评估后明确不做的处置（2026-12-22）
 
-- **不拆分 `server/api.mjs`**（当前 502 行、全部 REST 路由）：由路由契约测试（`test/routes.test.mjs`，87 条路由）与公开仓 HTTP 路由冒烟探针守护，拆分只会增加模块边界成本、无行为收益。
+- **不拆分 `server/api.mjs`**（当前 519 行、全部 REST 路由）：由路由契约测试（`test/routes.test.mjs`，91 条路由）与公开仓 HTTP 路由冒烟探针守护，拆分只会增加模块边界成本、无行为收益。
 - **不做定时自动备份**：避免后台隐式产生大文件与凭据副本；备份保持用户显式触发，恢复流程文档化。
 - **不做多用户 / 远程部署与登录鉴权**：与本地单机工具定位不符；当前安全边界依赖仅回环监听 + Host/Origin/CSP 校验。
 - **不做 OCR / 扫描 PDF 视觉解析**：引入原生依赖且体积与维护成本高；短期由用户提供带文本层 PDF 或 TeX 源码替代，保留为后续拓展项。
@@ -204,6 +219,7 @@ server/
   pipeline/         上下文编译器（预算 + 账本 + BM25）· 引擎（DAG/断点续跑/SSE）· 11 板块步骤
   skills.mjs        技能解析 → 工作流拆解 · 内置提示词
   tracker/          OpenAlex / arXiv / GitHub 发现源 · metasources（Crossref/S2/PubMed/DBLP/OpenReview）· 分诊 · 同期交卷 · 调度 · 精读队列
+  mathuniverse.mjs  MathUniverse 展示单源同步（DB → main.html db-data + materials · overrides 覆盖层）
   export/           MD / JSON / HTML · 手写 OOXML（DOCX/PPTX）· BibTeX/CSV/RIS/Zotero · 备份
   api.mjs           全部 REST 路由
 web/                React 18 + React Flow + d3-force + marked + pdf.js

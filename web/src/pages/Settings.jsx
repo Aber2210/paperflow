@@ -4,7 +4,7 @@ import { usePoll, get, post, put, del, fmt, dl, copy, downloadText } from '../ap
 import { useApp } from '../app.jsx';
 import { Card, Btn, Input, Select, Textarea, Modal, Field, Toggle, Tabs, Empty, Err, KV, TierChip, Spin, Chip } from '../ui.jsx';
 
-const TABS = [['models', '模型路由'], ['prompts', '提示词'], ['skills', '技能'], ['profile', '研究背景'], ['pipeline', '流水线'], ['cost', '成本预算'], ['tracker', '追踪源'], ['agent', 'Agent 接管'], ['data', '数据与备份']];
+const TABS = [['models', '模型路由'], ['prompts', '提示词'], ['skills', '技能'], ['profile', '研究背景'], ['pipeline', '流水线'], ['cost', '成本预算'], ['tracker', '追踪源'], ['agent', 'Agent 接管'], ['math', '展示同步'], ['data', '数据与备份']];
 
 export default function Settings({ tab: initial }) {
   const [tab, setTab] = useState(initial && TABS.some(t => t[0] === initial) ? initial : 'models');
@@ -20,6 +20,7 @@ export default function Settings({ tab: initial }) {
     {tab === 'cost' && <Cost />}
     {tab === 'tracker' && <TrackerCfg />}
     {tab === 'agent' && <AgentPanel />}
+    {tab === 'math' && <MathUniverse />}
     {tab === 'data' && <Data />}
   </>;
 }
@@ -242,20 +243,54 @@ function TrackerCfg() {
 }
 
 function AgentPanel() {
-  const { boot, toast } = useApp(); const t = usePoll('/api/agent/tasks?limit=50', 8000); const [task, setTask] = useState(null);
+  const { boot, toast } = useApp(); const t = usePoll('/api/agent/tasks?limit=50', 8000); const [task, setTask] = useState(null); const [cleaning, setCleaning] = useState(false);
   const items = t.data?.items || [];
+  const cleanup = async () => {
+    setCleaning(true);
+    try { const r = await post('/api/agent/cleanup', {}); t.refresh(); toast(`已取消 ${r.cancelled} 条过期任务 · 交还 ${r.handedOver} 条 · 回收等待运行 ${r.recovered} 个`); }
+    catch (e) { toast(e.message, 'err'); } finally { setCleaning(false); }
+  };
   return <div className="grid g23">
-    <Card title={`待处理任务（${t.data?.pending ?? 0}）`} extra={<div className="row"><Btn sm onClick={() => dl('/api/agent/export')}>导出 NDJSON</Btn><Btn sm onClick={async () => { const ok = await copy('请接管 PaperFlow 的待处理任务：循环执行 `node scripts/agent-bridge.mjs next` 领取任务，阅读临时目录（PAPERFLOW_TMP，默认系统临时目录）下 paperflow/tasks/<id>.md 中的完整指令，严格按输出要求写出结果文件，再用 `node scripts/agent-bridge.mjs submit <id> <结果文件>` 提交，直到没有待处理任务。'); toast(ok ? '接管提示词已复制' : '复制失败'); }}>复制接管提示词</Btn></div>}>
+    <Card title={`待处理任务（${t.data?.pending ?? 0}）`} extra={<div className="row"><Btn sm onClick={() => dl('/api/agent/export')}>导出 NDJSON</Btn><Btn sm disabled={cleaning} onClick={cleanup}>清理过期</Btn><Btn sm onClick={async () => { const ok = await copy('请接管 PaperFlow 的待处理任务：循环执行 `node scripts/agent-bridge.mjs next` 领取任务，阅读临时目录（PAPERFLOW_TMP，默认系统临时目录）下 paperflow/tasks/<id>.md 中的完整指令，严格按输出要求写出结果文件，再用 `node scripts/agent-bridge.mjs submit <id> <结果文件>` 提交，直到没有待处理任务。'); toast(ok ? '接管提示词已复制' : '复制失败'); }}>复制接管提示词</Btn></div>}>
       {items.filter(x => x.status === 'pending').length === 0 ? <Empty icon="🤖">没有待处理的 Agent 任务</Empty> : items.filter(x => x.status === 'pending').map(x => <div key={x.id} className="paper-row"><div><div className="paper-t" onClick={() => setTask(x)}>{x.title}</div><div className="paper-m"><span className="mono">{x.id}</span><span>{x.paper_title}</span><span>{x.node_key}</span><span>预估 {fmt.k(x.est_tokens)} tok</span><span>{fmt.ago(x.created_at)}</span><Chip status={x.run_status} /></div></div><div className="row"><Btn sm onClick={() => setTask(x)}>查看指令</Btn>{x.run_id && <Btn sm primary onClick={() => nav0('/run/' + x.run_id)}>运行页提交</Btn>}</div></div>)}
       <div className="small muted mt">最近完成 {items.filter(x => x.status !== 'pending').length} 条</div>
     </Card>
     <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-      <Card title="接管机制"><div className="small" style={{ lineHeight: 1.75 }}>三种桥接：① 本页面 / 运行页直接粘贴结果；② CLI（scripts/agent-bridge.mjs：next / list / submit）；③ HTTP（POST /api/agent/next 领取〔GET 兼容保留〕，POST /api/agent/tasks/:id/submit 提交）。等待期间运行释放并发槽；配置好模型后可点「交接给模型」把 pending 任务交还模型重试。</div><KV items={[['当前模式', boot.router?.mode === 'model' ? '模型' : 'Agent 接管'], ['待处理任务', boot.router?.pendingAgent ?? 0]]} /></Card>
+      <Card title="接管机制"><div className="small" style={{ lineHeight: 1.75 }}>三种桥接：① 本页面 / 运行页直接粘贴结果；② CLI（scripts/agent-bridge.mjs：next / list / submit）；③ HTTP（POST /api/agent/next 领取〔GET 兼容保留〕，POST /api/agent/tasks/:id/submit 提交）。默认路由：有启用模型时由 provider 执行；无模型、Agent 会话租约有效或开启「强制 Agent」时才交给 Agent。等待期间运行释放并发槽；「清理过期」取消超过 24 小时未领取的旧 pending 任务并回收无执行器的等待运行；配置好模型后可点「交接给模型」把 pending 任务交还模型重试，也可在流水线对单个运行「切模型 / 切 Agent」。</div><KV items={[['当前模式', boot.router?.mode === 'model' ? '模型' : 'Agent 接管'], ['待处理任务', boot.router?.pendingAgent ?? 0]]} /></Card>
       {task && <Card title={`指令预览 · ${task.id}`}><textarea className="in ta" style={{ minHeight: 240 }} readOnly value={task.instruction} /><div className="row mt"><Btn sm onClick={() => downloadText(task.id + '.md', task.instruction)}>下载</Btn><Btn sm onClick={async () => { await copy(task.instruction); toast('已复制'); }}>复制</Btn>{task.run_id && <Btn sm primary onClick={() => nav0('/run/' + task.run_id)}>去运行页提交</Btn>}</div></Card>}
     </div>
   </div>;
 }
 function nav0(p) { location.hash = '#' + p; }
+
+function MathUniverse() {
+  const { boot, refreshBoot, toast } = useApp();
+  const st = usePoll('/api/mathuniverse/status', 15000);
+  const s = boot.settings || {};
+  const sDir = s['mathuniverse.dir'] || ''; const sAuto = s['mathuniverse.autoSync'] !== false;
+  const [dir, setDir] = useState(sDir);
+  const [auto, setAuto] = useState(sAuto);
+  const [busy, setBusy] = useState(false);
+  useEffect(() => { setDir(sDir); setAuto(sAuto); }, [sDir, sAuto]);
+  const save = async (patch) => { try { await put('/api/settings', patch); refreshBoot(); st.refresh(); toast('已保存并同步展示'); } catch (e) { toast(e.message, 'err'); } };
+  const sync = async (force) => {
+    setBusy(true);
+    try { const r = await post('/api/mathuniverse/sync', { force }); st.refresh(); toast(r.skipped ? `未同步：${r.skipped === 'no-main' ? '目录中没有 main.html' : r.skipped === 'auto-sync-off' ? '自动同步已关闭' : r.skipped}` : `已同步 · 主页${r.changed ? '已更新' : '无变化'} · 材料页写入 ${r.pages} · 清理残留 ${r.pruned}`); }
+    catch (e) { toast(e.message, 'err'); } finally { setBusy(false); }
+  };
+  const last = st.data?.lastSync;
+  return <div className="grid" style={{ gap: 14 }}>
+    <Card title="MathUniverse 展示（/math-universe/main.html）" extra={<div className="row"><Btn sm onClick={() => window.open('/math-universe/main.html', '_blank', 'noopener')}>打开展示页</Btn></div>}>
+      <div className="small" style={{ lineHeight: 1.75 }}>单一数据源：展示页内嵌的 db-data（AI 前沿 / 时间线 / 事件日志 / 材料索引）与 <code>materials/&lt;paper_id&gt;.html</code> 全部由 PaperFlow 数据库实时生成（事件台账对齐 + 里程碑 + 论文速读），不再维护 <code>ai-progress.json</code> 或手工复制的 materials；<code>overrides.json</code> 只覆盖措辞与精选事件、不改台账事实。设置保存、调度器每次 tick 与「立即同步」都会触发同步，无变化不写盘，残留材料页自动清理，备份写入系统临时目录。</div>
+      <div className="grid g2 mt" style={{ gap: 12 }}>
+        <Field label="展示目录" hint="留空 = 仓库内 math-universe/；可填绝对路径或相对仓库路径"><Input value={dir} placeholder="math-universe" onChange={e => setDir(e.target.value)} /></Field>
+        <Field label="自动同步"><Toggle checked={auto} onChange={v => { setAuto(v); save({ 'mathuniverse.autoSync': v }); }} label="设置更新 / 调度器 tick 时自动同步（无变化不写盘）" /></Field>
+      </div>
+      <div className="row mt"><Btn onClick={() => save({ 'mathuniverse.dir': dir.trim() })}>保存目录</Btn><Btn primary disabled={busy} onClick={() => sync(false)}>立即同步</Btn><Btn disabled={busy} onClick={() => sync(true)}>强制重建</Btn></div>
+      {st.data && <div className="mt"><KV items={[['主页面', st.data.main ? '存在' : '缺失（放入 main.html 后点立即同步）'], ['展示网址', st.data.url], ['覆盖层', st.data.overrides || '无'], ['自动同步', st.data.autoSync ? '开' : '关'], ['上次同步', last?.at ? `${new Date(last.at).toLocaleString('zh-CN')} · 主页${last.changed ? '已更新' : '无变化'} · 材料 ${last.pages} 页 · 清理 ${last.pruned} · ${Object.entries(last.counts || {}).map(([k, n]) => `${k}:${n}`).join(' ')}` : '—']]} /></div>}
+    </Card>
+  </div>;
+}
 
 function Data() {
   const st = usePoll('/api/stats', 15000); useApp(); const s = st.data;

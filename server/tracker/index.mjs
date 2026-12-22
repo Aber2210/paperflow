@@ -5,7 +5,8 @@ import { scanOpenAlex, scanArxivRoster, scanArxivProgress, scanGithub, labs, lab
 import { scanHubs } from './hub.mjs';
 import { scanArxivAiMention, applyVerify, verifyStale } from './events.mjs';
 import { pumpDigest, saveBrief, digestCounts } from './digest.mjs';
-import { startRun, activeRuns, fallbackStaleWaiting } from '../pipeline/engine.mjs';
+import { startRun, activeRuns, fallbackStaleWaiting, recoverOrphanWaiting, cleanupPendingAgentTasks } from '../pipeline/engine.mjs';
+import { syncMathUniverse } from '../mathuniverse.mjs';
 import { routeFor, llmCall, createAgentTask } from '../llm/index.mjs';
 import { getPrompt, fill } from '../skills.mjs';
 import { scheduleDue } from './schedule.mjs';
@@ -277,7 +278,15 @@ export function onAgentTaskSubmitted(task, data) {
 let dueTimer = null;
 export function startScheduler() {
   clearInterval(dueTimer); dueTimer = setInterval(() => tick().catch(() => {}), 60000);
-  setTimeout(() => { try { pumpDeepRead(); } catch {} ; try { pumpDigest(); } catch {} ; try { fallbackStaleWaiting(); } catch {} ; bootCatchUp(); }, 15000);
+  setTimeout(async () => {
+    try { pumpDeepRead(); } catch {}
+    try { fallbackStaleWaiting(); } catch {}
+    try { cleanupPendingAgentTasks(); } catch {}
+    try { recoverOrphanWaiting(); } catch {}
+    try { await pumpDigest(); } catch {}
+    try { syncMathUniverse(); } catch {}
+    bootCatchUp();
+  }, 15000);
 }
 function bootCatchUp() {
   // 未手动回填也按回看天数执行每日扫描（台账 F-24：此前未 backfilled 直接 return，默认开启的每日扫描永不执行）
@@ -288,9 +297,14 @@ function bootCatchUp() {
 async function tick() {
   const s = getSetting('tracker.schedule', {});
   try { pumpDeepRead(); } catch {}
-  try { pumpDigest(); } catch {}
   // 等待 Agent 的运行若长期无人领取（且当前无 Agent 会话/无强制 agent），自动交还 provider 继续（见 engine.fallbackStaleWaiting）
   try { fallbackStaleWaiting(); } catch (e) { console.error('[tracker] fallback', e.message); }
+  // 清理超时未认领的 pending 任务（无主任务取消；绑定运行的交还并唤醒孤儿等待运行），再回收无执行器的孤儿等待运行（R5-3）
+  try { cleanupPendingAgentTasks(); } catch (e) { console.error('[tracker] cleanup', e.message); }
+  try { recoverOrphanWaiting(); } catch (e) { console.error('[tracker] recover', e.message); }
+  try { await pumpDigest(); } catch (e) { console.error('[tracker] digest', e.message); }
+  // MathUniverse 展示单源增量同步：内容无变化不写盘（R5-4；autoSync 关闭时跳过）
+  try { syncMathUniverse(); } catch (e) { console.error('[tracker] mathuniverse', e.message); }
   if (!s.enabled) return;
   const nowD = new Date(); const due = scheduleDue(s.time, nowD);
   const last = getSetting('tracker.lastScanAt', null);
