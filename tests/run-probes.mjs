@@ -67,7 +67,13 @@ for (const [name, jsonName] of list) {
     entry.failures = Object.entries(checks).filter(([, v]) => !v).map(([k]) => ({ check: k }));
     entry.pass = r.status === 0 && !!j && j.pass === true && entry.failures.length === 0;
     if (!j) entry.error = 'no output json: ' + (stderr || stdout).slice(-500);
-    else if (r.status !== 0) entry.error = 'exit=' + r.status;
+    else if (r.status !== 0) {
+      const detail = [];
+      if (j.errors?.length) detail.push('errors=' + JSON.stringify(j.errors).slice(0, 600));
+      if (j.assert) detail.push('assert=' + JSON.stringify(j.assert));
+      if (!detail.length) detail.push((stderr || stdout).slice(-400).replace(/\s+/g, ' '));
+      entry.error = 'exit=' + r.status + ' ' + detail.join(' ');
+    }
   } else {
     const jf = path.join(WORK, 'probes', jsonName);
     let j = null; try { j = JSON.parse(fs.readFileSync(jf, 'utf8')); } catch { /* 下面记录 */ }

@@ -93,16 +93,21 @@ try {
 
   // 3) 无头 Edge CDP
   const profile = path.join(TMP, 'edge-profile');
-  edge = spawn(EDGE, ['--headless=new', `--remote-debugging-port=3929${Math.floor(Math.random() * 9)}`, `--user-data-dir=${profile}`, '--no-first-run', '--disable-gpu', '--window-size=1440,900', 'about:blank'], { stdio: 'ignore' });
+  const dbgPort = 39290 + Math.floor(Math.random() * 9);
+  let edgeErr = '';
+  edge = spawn(EDGE, ['--headless=new', `--remote-debugging-port=${dbgPort}`, `--user-data-dir=${profile}`, '--no-first-run', '--no-default-browser-check', '--no-sandbox', '--disable-dev-shm-usage', '--disable-extensions', '--disable-gpu', '--window-size=1440,900', 'about:blank'], { stdio: ['ignore', 'ignore', 'pipe'] });
+  edge.stderr.on('data', d => { edgeErr = (edgeErr + d).slice(-4000); });
   let wsUrl;
-  for (let i = 0; i < 40; i++) {
+  // CI 偶发浏览器冷启动慢/提前退出：等待上限放宽到 60s，失败时带 exitCode 与 stderr 便于定位
+  for (let i = 0; i < 120; i++) {
+    if (edge.exitCode !== null) break;
     try {
-      const list = await (await fetch(`http://127.0.0.1:${edge.spawnargs.find(a => a.startsWith('--remote-debugging-port=')).split('=')[1]}/json/list`)).json();
+      const list = await (await fetch(`http://127.0.0.1:${dbgPort}/json/list`)).json();
       wsUrl = list.find(t => t.type === 'page')?.webSocketDebuggerUrl; if (wsUrl) break;
     } catch {}
-    await sleep(250);
+    await sleep(500);
   }
-  if (!wsUrl) throw new Error('edge CDP unavailable');
+  if (!wsUrl) throw new Error(`edge CDP unavailable (exit=${edge.exitCode}, browser=${EDGE}, stderr=${edgeErr.replace(/\s+/g, ' ').slice(-600)})`);
   ws = new WebSocket(wsUrl); await new Promise(r => ws.addEventListener('open', r));
   let seq = 0; const pending = new Map(); const pageErrors = [];
   ws.addEventListener('message', ev => { const m = JSON.parse(ev.data); if (m.id && pending.has(m.id)) { pending.get(m.id)(m); pending.delete(m.id); } else if (m.method === 'Runtime.exceptionThrown') pageErrors.push(String(m.params.exceptionDetails.exception?.description || m.params.exceptionDetails.text).slice(0, 500)); });
