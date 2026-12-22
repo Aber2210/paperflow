@@ -1,7 +1,7 @@
 // 工作流步骤处理器：每个节点读取上游产物的"有界摘要"，从不直接依赖对话历史
 import fs from 'node:fs';
 import { q, q1, run, J, S, now, getSetting } from '../db.mjs';
-import { compile, tok, cut, chunkBlocks, BM25, pageRefs, findPage } from './compiler.mjs';
+import { tok, chunkBlocks, BM25, pageRefs, findPage } from './compiler.mjs';
 import { getPrompt, fill, SCHEMAS } from '../skills.mjs';
 import { LIMITS } from '../llm/limits.mjs';
 import { extractPdf } from '../ingest/pdf.mjs';
@@ -9,7 +9,6 @@ import { unpackSource, texToDocument } from '../ingest/tex.mjs';
 import { ensurePaperFiles, getPaper, updatePaper } from '../ingest/import.mjs';
 import { plainToDocument } from '../ingest/plain.mjs';
 import { hubContextOf } from '../tracker/hub.mjs';
-import { mode } from '../llm/index.mjs';
 
 const BLOCK_TITLES = ['', '文献基本资料', '主要研究内容', '研究方法', '样本量', '研究时间', '图表解析', '主要结论', '创新点', '局限性', '研究可复刻性', '核心要点总结'];
 const PREF = { 1: ['front', 'abstract'], 2: ['abstract', 'introduction', 'related'], 3: ['method', 'experiments', 'appendix'], 4: ['experiments', 'method', 'results'], 5: ['experiments', 'method'], 6: [], 7: ['abstract', 'conclusion', 'results', 'discussion'], 8: ['abstract', 'introduction', 'conclusion', 'discussion', 'related'], 9: ['discussion', 'conclusion', 'method'], 10: ['method', 'experiments', 'appendix'], 11: ['abstract', 'conclusion'] };
@@ -92,7 +91,7 @@ export async function structure(ctx) {
 }
 
 export async function assets(ctx) {
-  const doc = ctx.doc, st = ctx.out('structure');
+  const doc = ctx.doc;
   const figures = (doc.figures || []).map(f => {
     const num = String(f.number); const re = new RegExp(`(?:figure|fig\\.?|table|tab\\.?|图|表|algorithm|algo\\.?)\\s*${num.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b(?![\\d.])`, 'gi');
     const refs = [];
@@ -127,7 +126,7 @@ export async function map(ctx, { node }) {
 export function blockItems(ctx, n) {
   const doc = ctx.doc, p = ctx.paper(), st = ctx.out('structure'), as = ctx.out('assets'), mp = ctx.out('map');
   const items = [];
-  items.push({ key: 'meta', title: '论文元数据', priority: 1, softCap: 700, text: `标题：${p.title || doc.meta?.title || ''}\n作者：${(p.authors || []).slice(0, 14).join('、')}\n发表：${p.venue || '—'} ${p.year || ''}\nDOI：${p.doi || '—'}　arXiv：${p.arxiv_id || '—'}\n文献类型初判：${st?.typeGuess || '未知'}\n篇幅：${doc.stats.pages || '—'} 页，${doc.stats.sections} 节，${doc.stats.figures} 个图表\n文本来源：${doc.source === 'tex' ? 'LaTeX 源码' : doc.source === 'pdf' ? 'PDF 全文' : doc.source === 'lean' ? 'Lean 源文件（定理陈述）' : doc.source === 'text' ? '仓库说明文本' : '仅元数据/摘要'}` });
+  items.push({ key: 'meta', title: '论文元数据', priority: 1, softCap: 700, text: `标题：${p.title || doc.meta?.title || ''}\n作者：${(p.authors || []).slice(0, 14).join('、')}\n发表：${p.venue || '—'} ${p.year || ''}\nDOI：${p.doi || '—'}\u3000arXiv：${p.arxiv_id || '—'}\n文献类型初判：${st?.typeGuess || '未知'}\n篇幅：${doc.stats.pages || '—'} 页，${doc.stats.sections} 节，${doc.stats.figures} 个图表\n文本来源：${doc.source === 'tex' ? 'LaTeX 源码' : doc.source === 'pdf' ? 'PDF 全文' : doc.source === 'lean' ? 'Lean 源文件（定理陈述）' : doc.source === 'text' ? '仓库说明文本' : '仅元数据/摘要'}` });
   const hubCtx = p.meta?.hub ? hubContextOf(p) : null;   // 集合仓库条目：这道题是什么、谁做的、验证到什么程度——每个板块都要看到
   if (hubCtx) items.push({ key: 'hub', title: '集合仓库条目说明（题目、贡献方式、验证状态）', priority: 1, softCap: 1400, text: hubCtx });
   if (st?.abstract) items.push({ key: 'abstract', title: '摘要', priority: 1, softCap: 800, text: st.abstract });
@@ -260,7 +259,7 @@ export async function qa(ctx, { node, def }) {
 
 export async function relate(ctx, { node, def }) {
   const p = ctx.paper(); const get = k => ctx.out(k)?.data;
-  const b1 = get('block01'), b2 = get('block02'), b7 = get('block07'), b11 = get('block11');
+  const b2 = get('block02'), b7 = get('block07'), b11 = get('block11');
   const card = [b2?.objective, b7?.findings?.[0], b11?.quick].filter(Boolean).join(' ');
   const words = [...new Set(((p.title || '') + ' ' + (p.abstract || '') + ' ' + card).toLowerCase().match(/[a-z][a-z\-]{3,}/g) || [])].filter(w => !STOP.has(w)).slice(0, 10);
   // 候选检索：FTS 命中先用「已精读论文」的部分索引（idx_papers_has_reading，仅数十行）做交集，

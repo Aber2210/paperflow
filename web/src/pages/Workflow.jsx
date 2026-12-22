@@ -1,13 +1,11 @@
 // 运行详情：React Flow 工作流画布（3 阶段 × 18 节点）+ SSE 实时 + 节点账本/产出 + Agent 接管面板 + 事件日志
-import React, { useEffect, useMemo, useState, useCallback, useRef } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { ReactFlow, Background, Controls, MiniMap, Handle, Position, MarkerType } from '@xyflow/react';
-import { usePoll, useSSE, get, post, fmt, dl, copy, downloadText, STATUS, TIERS } from '../api.js';
+import { usePoll, useSSE, get, post, fmt, dl, copy, downloadText, TIERS } from '../api.js';
 import { nav, navBack, useApp } from '../app.jsx';
-import { Card, Chip, TierChip, Btn, Prog, Markdown, Modal, Tabs, Empty, Err, Spin, KV } from '../ui.jsx';
+import { Card, Chip, TierChip, Btn, Prog, Markdown, Tabs, Empty, Err, KV } from '../ui.jsx';
 
-const PHASES = ['P1 · 结构化', 'P2 · 深度精读', 'P3 · 质检与归档'];
 const ACTIVE = ['queued', 'running', 'waiting_agent'];
-const W = { 1: 270, 2: 270, 3: 270 };
 
 function WfNode({ data, selected }) {
   const n = data.n; const active = ['running', 'waiting_agent'].includes(n.status);
@@ -42,7 +40,7 @@ function buildGraph(nodes) {
 }
 
 export default function Workflow({ id }) {
-  const { boot, toast, refreshBoot } = useApp();
+  const { toast, refreshBoot } = useApp();
   const run = usePoll('/api/runs/' + id, 4000);
   const [sel, setSel] = useState(null); const [logs, setLogs] = useState([]); const [stream, setStream] = useState(''); const [tab, setTab] = useState('log');
   const r = run.data;
@@ -103,8 +101,7 @@ export default function Workflow({ id }) {
 }
 
 function NodeDetail({ n, full, run, onRefresh, toast }) {
-  const out = full?.output; const input = full?.input; const ledgers = input?.ledgers || [];
-  const [showAll, setShowAll] = useState(false);
+  const out = full?.output;   const input = full?.input; const ledgers = input?.ledgers || [];
   const dur = n.started_at && n.finished_at ? fmt.ms(new Date(n.finished_at) - new Date(n.started_at)) : null;
   const via = input?.via || (n.model === 'agent' ? 'agent' : n.model ? 'model' : null);
   const taskId = n.progress?.agentTask;

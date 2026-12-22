@@ -1,8 +1,6 @@
 // 导出中心：单篇（MD / JSON / HTML / DOCX / PPTX）· 论文库（BibTeX / CSV / JSON）· 全库备份
-import fs from 'node:fs';
-import path from 'node:path';
 import { Marked } from 'marked';
-import { q, J, db, DATA_DIR } from '../db.mjs';
+import { q, J } from '../db.mjs';
 import { docxFromMarkdown, pptxFromMarkdown, xmlOk } from './ooxml.mjs';
 // 备份实现拆到 backup.mjs（动态表清单 + SQLite 快照 + 凭据脱敏 + 流式打包）；这里保留导出名兼容旧调用方。
 export { backupZip } from './backup.mjs';
@@ -32,7 +30,7 @@ export function enrichedMarkdown(p, r) {
 }
 
 const toJson = (p) => {
-  const { reading, figures, ...rest } = p; const r = readingOf(p);
+  const { reading: _reading, figures, ...rest } = p; const r = readingOf(p);
   return { schema: 'paperflow.reading/1.0', exported_at: new Date().toISOString(), paper: rest, reading: r ? { ...r, figures } : null };
 };
 

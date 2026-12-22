@@ -166,7 +166,6 @@ try {
     const tasksInModelMode = q1("SELECT COUNT(*) c FROM agent_tasks WHERE node_key LIKE 'event:%' AND id NOT LIKE 'at_probe_%'")?.c || 0;
     // 手动「核查」按钮：即使模型模式也生成 Agent 任务（verifyTask 返回 mode:'agent'）
     const vtB = ev.verifyTask('ev_probe_b');
-    const taskB = q1("SELECT * FROM agent_tasks WHERE id=?", vtB.taskId);
     run('DELETE FROM agent_tasks WHERE id=?', vtB.taskId);
     run("DELETE FROM models WHERE provider_id='prov_probe'");
     run("DELETE FROM providers WHERE id='prov_probe'");

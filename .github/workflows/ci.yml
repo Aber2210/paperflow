@@ -32,6 +32,9 @@ jobs:
       - name: Install dependencies
         run: npm ci --no-audit --no-fund
 
+      - name: Lint (ESLint, 0 errors allowed)
+        run: npm run lint
+
       - name: Unit tests
         run: npm test
 

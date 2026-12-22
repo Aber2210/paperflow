@@ -2,7 +2,7 @@
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
-import { ROOT, DATA_DIR, q, q1 } from './db.mjs';
+import { ROOT, DATA_DIR, q1 } from './db.mjs';
 import { seedEvents } from './tracker/events.mjs';
 import { router } from './api.mjs';
 import { json } from './http.mjs';
@@ -76,4 +76,4 @@ const start = (port, tries = 0) => new Promise((resolve) => {
     resolve(port);
   });
 });
-const port = await start(+(process.env.PORT || 3000));
+await start(+(process.env.PORT || 3000));

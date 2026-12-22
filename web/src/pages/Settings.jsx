@@ -1,9 +1,8 @@
 // 设置：模型路由 / 提示词 / 技能 / 研究背景 / 流水线 / 追踪源 / Agent 接管 / 数据备份
-import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { useFetch, usePoll, get, post, put, del, fmt, dl, copy, downloadText } from '../api.js';
+import React, { useEffect, useRef, useState } from 'react';
+import { usePoll, get, post, put, del, fmt, dl, copy, downloadText } from '../api.js';
 import { useApp } from '../app.jsx';
-import { Card, Btn, Input, Select, Textarea, Modal, Field, Toggle, Tabs, Empty, Err, Markdown, KV, TierChip, Spin, Chip } from '../ui.jsx';
-import { AgentTaskPanel } from './Workflow.jsx';
+import { Card, Btn, Input, Select, Textarea, Modal, Field, Toggle, Tabs, Empty, Err, KV, TierChip, Spin, Chip } from '../ui.jsx';
 
 const TABS = [['models', '模型路由'], ['prompts', '提示词'], ['skills', '技能'], ['profile', '研究背景'], ['pipeline', '流水线'], ['tracker', '追踪源'], ['agent', 'Agent 接管'], ['data', '数据与备份']];
 
@@ -195,7 +194,7 @@ function TrackerCfg() {
 }
 
 function AgentPanel() {
-  const { boot, refreshBoot, toast } = useApp(); const t = usePoll('/api/agent/tasks?limit=50', 8000); const s = boot.settings || {}; const [task, setTask] = useState(null);
+  const { boot, toast } = useApp(); const t = usePoll('/api/agent/tasks?limit=50', 8000); const [task, setTask] = useState(null);
   const items = t.data?.items || [];
   return <div className="grid g23">
     <Card title={`待处理任务（${t.data?.pending ?? 0}）`} extra={<div className="row"><Btn sm onClick={() => dl('/api/agent/export')}>导出 NDJSON</Btn><Btn sm onClick={async () => { const ok = await copy('请接管 PaperFlow 的待处理任务：循环执行 `node scripts/agent-bridge.mjs next` 领取任务，阅读临时目录（PAPERFLOW_TMP，默认系统临时目录）下 paperflow/tasks/<id>.md 中的完整指令，严格按输出要求写出结果文件，再用 `node scripts/agent-bridge.mjs submit <id> <结果文件>` 提交，直到没有待处理任务。'); toast(ok ? '接管提示词已复制' : '复制失败'); }}>复制接管提示词</Btn></div>}>
@@ -211,7 +210,7 @@ function AgentPanel() {
 function nav0(p) { location.hash = '#' + p; }
 
 function Data() {
-  const st = usePoll('/api/stats', 15000); const { toast } = useApp(); const s = st.data;
+  const st = usePoll('/api/stats', 15000); useApp(); const s = st.data;
   return <div className="grid g2">
     <Card title="存储"><KV items={[['数据库', `${s?.storage?.dbMB ?? '—'} MB`], ['已解析文档', s?.storage?.docs], ['论文 PDF', s?.papers?.withPdf], ['运行', s?.runs?.total], ['LLM 调用', s?.llm?.calls]]} /></Card>
     <Card title="备份与恢复"><div className="small" style={{ lineHeight: 1.7 }}>备份 zip 含 <code>paperflow.sqlite</code> 快照（凭据已清空）、全部业务表 JSON（凭据已脱敏）、PDF/TeX 附件、<code>RESTORE.md</code> 与 <code>restore.mjs</code>；解压到 data/ 目录、按需运行 <code>node restore.mjs</code> 后重启即可恢复，凭据需重新填写。</div><div className="row mt"><Btn primary onClick={() => dl('/api/backup')}>下载全库备份</Btn></div></Card>

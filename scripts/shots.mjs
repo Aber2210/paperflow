@@ -39,7 +39,7 @@ let failed = 0;
 try {
 for (const route of routes) {
   errors.length = 0;
-  const [r, q] = route.split('?');
+  const [r] = route.split('?');
   const name = (route.replace(/[^a-z0-9]+/gi, '_').replace(/^_|_$/g, '') || 'home') + '.png';
   try {
     process.stderr.write(`[${route}] 导航…\n`);

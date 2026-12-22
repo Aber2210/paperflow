@@ -1,11 +1,11 @@
 // Probe R1-B-07 / R1-B-15 / R1-B-10 (module level) + API queries; R1-B-09 upload dedup via HTTP
 import fs from 'node:fs';
 import path from 'node:path';
-import { WORK, REPO, mod } from './lib.mjs';
+import { WORK, mod } from './lib.mjs';
 process.env.PAPERFLOW_DATA = path.join(WORK, 'data-ingest');
 process.env.PAPERFLOW_TMP = path.join(WORK, 'tmp-ingest');
 const imp = await import(mod('server/ingest/import.mjs'));
-const { q, q1, run } = await import(mod('server/db.mjs'));
+const { q1, run } = await import(mod('server/db.mjs'));
 const { createPaper, updatePaper, findExisting, deletePaper } = imp;
 const { startServer, waitUp, stop, req } = await import('./lib.mjs');
 const out = {};

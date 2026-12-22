@@ -94,7 +94,7 @@ export function stripCommands(src) {
     while (src[j] === ' ') j++;
     if (src[j] === '[') { const e = matchBracket(src, j); j = e < 0 ? j : e + 1; }
     if (KEEP.has(name)) { const [a, nj] = readArg(src, j); if (a != null) { out += stripCommands(a); j = nj; } i = j; continue; }
-    if (name === 'href') { const [u, nj] = readArg(src, j); let k = nj; const [a, nk] = readArg(src, k); if (a != null) { out += stripCommands(a); k = nk; } i = k; continue; }
+    if (name === 'href') { const [, nj] = readArg(src, j); let k = nj; const [a, nk] = readArg(src, k); if (a != null) { out += stripCommands(a); k = nk; } i = k; continue; }
     if (name === 'footnote') { const [a, nj] = readArg(src, j); if (a != null) { out += ' (脚注: ' + stripCommands(a) + ')'; j = nj; } i = j; continue; }
     if (/^(d?|t)?frac$/.test(name)) { const [a, nj] = readArg(src, j); const [b, nk] = a != null ? readArg(src, nj) : [null, nj]; if (a != null && b != null) { out += `(${stripCommands(a)})/(${stripCommands(b)})`; j = nk; } i = j; continue; }
     if (MATH_ACCENT.has(name)) { const [a, nj] = readArg(src, j); if (a != null) { out += stripCommands(a); j = nj; } i = j; continue; }

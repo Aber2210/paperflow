@@ -5,8 +5,6 @@
 //   google-deepmind/alphaproof-nexus-results AlphaProof Nexus 解出的 Erdős / OEIS / Stacks / 人机协作题（Lean 证明）
 // 条目口径（务必如实）：所有"已解决"都是**仓库自述**，这里只转述并标注验证状态（有 Lean 形式化 / 未形式化），
 // 不替数学共同体背书。贡献方式分三类：AI 发现的结果 / AI 对人类论文的形式化 / 人机协作。
-import fs from 'node:fs';
-import path from 'node:path';
 import crypto from 'node:crypto';
 import { q, q1, run, J, S, now, getSetting, tx } from '../db.mjs';
 import { emit } from '../http.mjs';

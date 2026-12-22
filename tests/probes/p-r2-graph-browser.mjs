@@ -35,7 +35,7 @@ fs.mkdirSync(WORK, { recursive: true });
 // 1) 生成合成数据（不触碰真实 data/）
 process.env.PAPERFLOW_DATA = DATA;
 process.env.PAPERFLOW_TMP = TMP;
-const { db, q, q1, run } = await import('../../server/db.mjs');
+const { db, q1, run } = await import('../../server/db.mjs');
 const N = 380, TAGS = 48;
 const now = new Date().toISOString();
 txSeed();

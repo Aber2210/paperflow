@@ -1,8 +1,8 @@
 // AI 学术追踪：御三家实验室 + GitHub 动态；时间线 / 同期交卷 / GitHub / 覆盖审计 / 精读队列
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { usePoll, useSSE, post, put, qs, fmt, labColor, FIELDS, STATUS } from '../api.js';
 import { nav, useApp } from '../app.jsx';
-import { Card, Stat, Chip, Btn, Input, Select, Toggle, Modal, Field, Empty, Err, Tabs, Pill, Spin, BarRows, Textarea, Fold, LoadGate } from '../ui.jsx';
+import { Card, Stat, Chip, Btn, Input, Select, Toggle, Modal, Field, Empty, Err, Tabs, Spin, BarRows, Textarea, Fold, LoadGate } from '../ui.jsx';
 
 const STATUS_L = { confirmed: '已确认', rejected: '已排除', needs_review: '待复核' };
 const LEVELS = [0, 1, 2, 3];
@@ -28,7 +28,7 @@ export default function Tracker() {
   const hubOv = usePoll('/api/tracker/hubs?size=1', 30000);
   const [tab, setTab] = useState('events'); const [f, setF] = useState({ status: '', lab: '', kind: '', major: false, min_level: '', q: '', page: 1 });
   const items = usePoll('/api/tracker/items' + qs({ ...f, major: f.major ? 1 : '', size: 40 }), 15000, [qs({ ...f, size: 40 })]);
-  const [backfill, setBackfill] = useState(false); const [sched, setSched] = useState(false); const [since, setSince] = useState(''); const [busy, setBusy] = useState('');
+  const [backfill, setBackfill] = useState(false); const [sched, setSched] = useState(false); const [since, setSince] = useState(''); const [, setBusy] = useState('');
   useSSE('/api/tracker/events', { state: () => ov.refresh(), backfill: () => ov.refresh(), scan: () => { ov.refresh(); hubOv.refresh(); }, hub: () => { ov.refresh(); hubOv.refresh(); } });
   const o = ov.data;
   const tabRef = useRef(null);
@@ -176,7 +176,7 @@ function EventForm({ ev, labels, onClose, onSave }) {
     <Field label="自动关联正则" hint="在集合仓库条目和已精读论文的标题 / 摘要里匹配"><Input value={f.match || ''} onChange={set('match')} className="mono" /></Field>
     <Field label="来源（每行一条：标签 | 网址 | primary / verification / secondary）"><Textarea rows={4} value={f.sourcesText || ''} onChange={src('sourcesText')} /></Field>
     <Field label="备注"><Textarea rows={2} value={f.notes || ''} onChange={set('notes')} /></Field>
-    <div className="row right"><Btn onClick={onClose}>取消</Btn><Btn primary onClick={() => { const { sourcesText, papers, auto_ids, ...rest } = f; const sources = sourcesText.split('\n').map(l => l.split('|').map(x => x.trim())).filter(a => a[1]).map(a => ({ label: a[0] || a[1], url: a[1], kind: a[2] || 'secondary' })); onSave({ ...rest, sources, paper_ids: ev.paper_ids || [] }); }}>保存</Btn></div>
+    <div className="row right"><Btn onClick={onClose}>取消</Btn><Btn primary onClick={() => { const { sourcesText, papers: _papers, auto_ids: _auto_ids, ...rest } = f; const sources = sourcesText.split('\n').map(l => l.split('|').map(x => x.trim())).filter(a => a[1]).map(a => ({ label: a[0] || a[1], url: a[1], kind: a[2] || 'secondary' })); onSave({ ...rest, sources, paper_ids: ev.paper_ids || [] }); }}>保存</Btn></div>
   </div>;
 }
 // 进展追踪：这些事件的进展以天计，这里用时间轴 + 核验阶梯 + 关联论文精读状态来呈现
@@ -207,7 +207,7 @@ function ProgressPanel({ onEdit }) {
         <div className="row" style={{ marginLeft: 190, position: 'relative', height: 18 }}>
           {months.map(m => <span key={+m} className="small muted mono" style={{ position: 'absolute', left: dayX(m, T0, T1) + '%', transform: 'translateX(2px)' }}>{m.getMonth() + 1}月</span>)}
         </div>
-        {evs.map(ev => { const st = ladderOf(ev); return <div key={ev.id} className="row" style={{ height: 26, cursor: 'pointer', background: (sel || evs[0]?.id) === ev.id ? 'var(--info-bg)' : undefined }} onClick={() => setSel(ev.id)}>
+        {evs.map(ev => { return <div key={ev.id} className="row" style={{ height: 26, cursor: 'pointer', background: (sel || evs[0]?.id) === ev.id ? 'var(--info-bg)' : undefined }} onClick={() => setSel(ev.id)}>
           <div className="small" style={{ width: 190, flex: 'none', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={ev.problem}>{ev.problem}</div>
           <div style={{ position: 'relative', flex: 1, height: 26, borderTop: '1px dashed var(--line2)' }}>
             {months.map(m => <i key={+m} style={{ position: 'absolute', left: dayX(m, T0, T1) + '%', top: 0, bottom: 0, width: 1, background: 'var(--line)' }} />)}

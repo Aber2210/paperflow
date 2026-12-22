@@ -1,12 +1,11 @@
 // Probe R1-C-10 inferTier, R1-C-11 parseDoi, R1-C-04 pumpDeepRead default, R1-B-17/C-16 bursts fields
 import fs from 'node:fs';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
-import { WORK, REPO, mod } from './lib.mjs';
+import { WORK, mod } from './lib.mjs';
 process.env.PAPERFLOW_DATA = path.join(WORK, 'data-misc');
 process.env.PAPERFLOW_TMP = path.join(WORK, 'tmp-misc');
 const dbm = await import(mod('server/db.mjs'));
-const { q, q1, run, setSetting } = dbm;
+const { q1, run, setSetting } = dbm;
 const llm = await import(mod('server/llm/index.mjs'));
 const imp = await import(mod('server/ingest/import.mjs'));
 const trk = await import(mod('server/tracker/index.mjs'));

@@ -1,10 +1,10 @@
 // PaperFlow 前端入口：应用外壳（侧栏 + 路由 + 全局状态）
-import React, { createContext, useContext, useEffect, useState, Component, lazy, Suspense } from 'react';
+import React, { useEffect, useState, Component, lazy, Suspense } from 'react';
 import { createRoot } from 'react-dom/client';
 import '@xyflow/react/dist/style.css';
 import './styles.css';
 import { usePoll } from './api.js';
-import { AppCtx, useApp, nav, useRoute } from './app.jsx';
+import { AppCtx, nav, useRoute } from './app.jsx';
 import { Chip, Spin, useToast } from './ui.jsx';
 import Dashboard from './pages/Dashboard.jsx';
 import Library from './pages/Library.jsx';

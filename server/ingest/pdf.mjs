@@ -57,7 +57,6 @@ export async function parsePdf(buffer) {
 // ---- 行 → 文档模型 ----
 const KEY = 'abstract|summary|introduction|background|related works?|preliminar(y|ies)|problem (setup|statement|formulation)|method(s|ology)?|approach|model|framework|architecture|experiments?|experimental (setup|results)|implementation|setup|training|results?|analysis|evaluation|ablations?( stud(y|ies))?|discussion|conclusions?|concluding remarks|limita(tions|tion)|acknowledge?ments?|funding|references|bibliography|appendix|appendices|supplementary( material| information)?|derivations?|proofs?( of [a-z ]+)?|theorems?|algorithms?|datasets?|data|inference|broader impact|ethics?( statement)?|reproducibility|future work|key contributions|contributions|notation|overview';
 const HEAD_NUM = /^\s*(?:(?:\d{1,2}(?:\.\d{1,2}){0,2})\.?|(?:[IVXLC]{1,5})\.?|(?:[A-H])(?:\.\d{1,2})?)\s+(\S.*)$/;
-const HEAD_KEYWORD = new RegExp('^\\s*(' + KEY + ')\\b\\s*\\.?\\s*$', 'i');
 const CAPTION = /^(Figure|Fig\.|FIGURE|Fig|Table|TABLE|Tab\.|Scheme|Algorithm)\s*\.?\s*(\d{1,3}|[IVXLC]{1,5}|[A-Z]\.?\d{1,3}|S\d{1,3})\s*[:.|—–-]\s*(.{3,})$/;
 const CN_CAPTION = /^(图|表)\s*(\d{1,3})\s*[:：.]?\s*(.{3,})$/;
 

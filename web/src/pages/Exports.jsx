@@ -1,8 +1,8 @@
 // 导出中心：单篇（MD / JSON / HTML / DOCX / PPTX）· 批量（BibTeX / CSV / JSON）· 全库备份
 import React, { useState } from 'react';
-import { useFetch, dl, qs, fmt } from '../api.js';
+import { useFetch, dl, qs } from '../api.js';
 import { nav } from '../app.jsx';
-import { Card, Btn, Input, Select, Toggle, Empty, Markdown } from '../ui.jsx';
+import { Card, Btn, Input, Select, Empty, Markdown } from '../ui.jsx';
 
 const SINGLE = [['md', 'Markdown', '11 板块 + 核心卡片 + QA，可脱离系统阅读'], ['json', 'JSON', '完整结构：板块 data、图表、引用边、账本'], ['html', 'HTML', '自带样式的独立网页，可直接分享'], ['docx', 'Word', '标题/列表/表格映射为 Word 样式，适合二次编辑'], ['pptx', 'PowerPoint', '板块 → 页，--- 分页，要点列表 → 项目符号']];
 const BULK = [['bibtex', 'BibTeX', '.bib'], ['csv', 'CSV 表格', '.csv'], ['json', 'JSON', '.json']];

@@ -32,7 +32,7 @@ const setCheck = (name, ok, info) => { out.checks[name] = !!ok; if (info !== und
 
 let srv = null;
 try {
-  const { q, q1, run, now, setSetting } = await mod('server/db.mjs');
+  const { q1, run, now, setSetting } = await mod('server/db.mjs');
 
   // ---------- 种子数据（N-04 脱敏 + N-06/N-07 用） ----------
   const SECRETS = {

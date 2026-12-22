@@ -53,7 +53,6 @@ export function useSSE(path, handlers, deps = []) {
     es.onopen = () => ref.current.open?.();
     es.onerror = () => ref.current.close?.();
     return () => es.close();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [path]);
 }
 

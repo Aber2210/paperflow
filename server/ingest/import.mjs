@@ -248,7 +248,6 @@ function findExistingPdf(data) {
 const splitAuthors = (s) => String(s || '').split(/\s*(?:;|,|，|；|\\and\b|\band\b)\s*/i).map(x => x.trim()).filter(Boolean);
 
 export async function importUpload({ filename, data }, opts = {}) {
-  const name = (filename || '').toLowerCase();
   if (isPdf(data)) {
     const existing = (opts.doi ? findExisting({ doi: opts.doi }) : null) || findExistingPdf(data);
     if (existing && !opts.force) return { paper: withCollections(existing, opts.collections), existing: true };

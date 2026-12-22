@@ -1,9 +1,8 @@
 // G4 复验（整改新增探针）：F-11 修复后的合并逻辑、F-24 未回填 tick、F-28 OpenAlex+TeX（mock fetch）、F-04 IP 判定、F-26 筛选
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { WORK, REPO, mod } from './lib.mjs';
+import { WORK, mod } from './lib.mjs';
 
 
 const out = {};

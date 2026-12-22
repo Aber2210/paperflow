@@ -5,7 +5,7 @@
 // 两条通道的论文都可以在界面上点「手动解读」强制改走 provider 或 Agent。
 import { q, q1, run, now, uid, S, J, getSetting } from '../db.mjs';
 import { emit } from '../http.mjs';
-import { llmCall, mode, routeFor, agentBudget, createAgentTask, waitAgentTask, agentPresenceActive, activeModels, LEASE_MS } from '../llm/index.mjs';
+import { llmCall, routeFor, agentBudget, createAgentTask, waitAgentTask, agentPresenceActive, activeModels, LEASE_MS } from '../llm/index.mjs';
 import { compile, tok } from './compiler.mjs';
 import { workflowFor } from '../skills.mjs';
 import { handlers } from './steps.mjs';
@@ -127,7 +127,6 @@ function nodeSummary(n) { return { key: n.key, title: n.title, phase: n.phase, i
 const NODE_SUMMARY_COLS = 'key, title, phase, idx, status, model, tier, progress, tokens_in, tokens_out, error, started_at, finished_at, deps';
 export function runSummary(r) {
   const nodes = q(`SELECT ${NODE_SUMMARY_COLS} FROM nodes WHERE run_id=? ORDER BY idx`, r.id);
-  const done = nodes.filter(n => n.status === 'done').length + nodes.filter(n => n.status === 'skipped').length;
   const cfg = J(r.config, {}) || {};
   const paper = q1('SELECT title, source, collections, arxiv_id FROM papers WHERE id=?', r.paper_id);
   return { id: r.id, paper_id: r.paper_id, kind: r.kind, status: r.status, progress: +(r.progress || 0).toFixed(3), current: r.current, created_at: r.created_at, started_at: r.started_at, finished_at: r.finished_at, trigger: r.trigger, stats: J(r.stats, {}), nodes: nodes.map(nodeSummary),
@@ -396,8 +395,8 @@ export function resumeInterrupted() {
   // 普通通道：先按论文的前沿优先级（papers.meta.frontier，2 前沿 / 1 支撑 / 0 微条目，缺省 1）降序，
   // 同档内再按创建时间先进先出。此前是纯 FIFO，导致「引理级微条目」与「新反例」抢同一批槽位。
   const queued = q("SELECT r.*, COALESCE(json_extract(p.meta,'$.frontier'),1) AS frontier FROM runs r LEFT JOIN papers p ON p.id=r.paper_id WHERE r.status='queued'").map(r => ({ r, frontier: r.frontier ?? 1, direct: runIsDirect(r) }));
-  for (const { r, direct } of queued.filter(x => x.direct).sort((a, b) => (b.r.created_at || '').localeCompare(a.r.created_at || ''))) enqueue(r.id, true);
-  for (const { r, direct, frontier } of queued.filter(x => !x.direct).sort((a, b) => (b.frontier - a.frontier) || (a.r.created_at || '').localeCompare(b.r.created_at || ''))) enqueue(r.id, false);
+  for (const { r } of queued.filter(x => x.direct).sort((a, b) => (b.r.created_at || '').localeCompare(a.r.created_at || ''))) enqueue(r.id, true);
+  for (const { r } of queued.filter(x => !x.direct).sort((a, b) => (b.frontier - a.frontier) || (a.r.created_at || '').localeCompare(b.r.created_at || ''))) enqueue(r.id, false);
   return rows.length;
 }
 export function activeRuns() { return q(`SELECT * FROM runs WHERE status IN ${ACTIVE} ORDER BY created_at`).map(runSummary); }

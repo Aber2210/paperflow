@@ -1,8 +1,8 @@
 // 论文库：检索/筛选/分面、分类管理、导入（链接 / PDF / TeX）、批量操作、列表与表格视图
-import React, { useEffect, useMemo, useState, useRef, useCallback } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { useFetch, usePoll, get, post, put, del, qs, fmt, dl, FIELDS, LABS, labName, labColor, ORIGINS, originInfo } from '../api.js';
 import { nav, useApp } from '../app.jsx';
-import { Card, Chip, Btn, Input, Select, Modal, Field, Empty, Pill, Spin, Toggle, Err, Tabs, Markdown } from '../ui.jsx';
+import { Card, Chip, Btn, Input, Select, Modal, Field, Empty, Spin, Markdown } from '../ui.jsx';
 
 const rd = (p) => { try { return typeof p.reading === 'string' ? JSON.parse(p.reading) : p.reading || {}; } catch { return {}; } };
 // 分面里的 lab 存的是 id，标签用展示名

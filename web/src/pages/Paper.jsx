@@ -1,8 +1,8 @@
 // 论文详情：精读解读（板块 + 页码证据跳转）、PDF 阅读器、原文结构、运行历史、关系、追踪信息、编辑与导出
 import React, { useEffect, useMemo, useState } from 'react';
-import { useFetch, post, put, del, fmt, dl, FIELDS, labName, labColor, originInfo, copy } from '../api.js';
+import { useFetch, post, put, del, fmt, dl, FIELDS, labName, labColor, originInfo } from '../api.js';
 import { nav, useApp } from '../app.jsx';
-import { Card, Chip, Btn, Input, Select, Textarea, Modal, Field, Empty, Markdown, Tabs, Err, Prog, KV, TierChip } from '../ui.jsx';
+import { Card, Chip, Btn, Input, Select, Textarea, Modal, Field, Empty, Markdown, Tabs, KV, TierChip } from '../ui.jsx';
 import PdfViewer from './blocks/PdfViewer.jsx';
 import { MiniFlow } from './blocks/MiniFlow.jsx';
 
@@ -24,7 +24,7 @@ export default function Paper({ id }) {
   const remove = async () => { if (!confirm('确认删除该论文及其精读结果？')) return; try { await del('/api/papers/' + id); refreshBoot(); toast('已删除'); nav('/library'); } catch (e) { toast(e.message, 'err'); } };
   if (!p) return <div className="muted">加载中…</div>;
   const doc = d.data.doc; const blocks = reading?.blocks || {}; const activeRun = d.data.runs.find(x => ['queued', 'running', 'waiting_agent'].includes(x.status));
-  const b1 = blocks.block01?.data || {}, b6 = blocks.block06?.data || {}, b8 = blocks.block08?.data || {}, b10 = blocks.block10?.data || {}, b11 = blocks.block11?.data || {};
+  const b8 = blocks.block08?.data || {}, b10 = blocks.block10?.data || {}, b11 = blocks.block11?.data || {};
   const tabs = [['reading', '精读解读', reading ? 11 : null], ['pdf', 'PDF 阅读', p.has_pdf ? null : 0], ['structure', '原文结构', doc?.sections?.length], ['runs', '运行历史', d.data.runs.length], ['relations', '关系', d.data.related?.length], ...(d.data.tracker ? [['tracker', '追踪信息']] : [])];
   return <>
     <div className="page-h">

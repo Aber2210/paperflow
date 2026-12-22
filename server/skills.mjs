@@ -1,7 +1,7 @@
 // 技能 → 工作流：把技能 Markdown 自动拆解为可视化工作流节点；提示词与设置的种子数据
 import fs from 'node:fs';
 import path from 'node:path';
-import { q, q1, run, J, S, now, uid, ROOT } from './db.mjs';
+import { q1, run, S, now, ROOT } from './db.mjs';
 import { LIMITS } from './llm/limits.mjs';
 
 const SKILL_ID = 'literature-deep-reading';

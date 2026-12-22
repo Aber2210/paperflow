@@ -2,12 +2,11 @@
 // 判定口径来自 B-01 整改后的确认基线（归档输出）；不依赖随机 id、时间戳与耗时。
 
 const arrEq = (a, b) => Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((x, i) => x === b[i]);
-const has = (o, k) => o && Object.prototype.hasOwnProperty.call(o, k);
 
 export const validators = {
   'p-agent.mjs'(j, T) {
     const c1 = j.claim1 || {}, c2 = j.claim2 || {};
-    T.eq('no_error', !!j.error ? j.error : undefined, undefined);
+    T.eq('no_error', j.error ? j.error : undefined, undefined);
     T.ok('claim_ids', new Set([c1.id, c2.id]).size === 2 && c1.id !== c2.id);
     T.ok('claim_ids_expected', [c1.id, c2.id].sort().join(',') === 'at_probe_1,at_probe_2');
     T.eq('claim1_id', c1.id, 'at_probe_2');

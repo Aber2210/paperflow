@@ -2,7 +2,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { unzipSync, strFromU8 } from 'fflate';
-import { WORK, REPO, mod } from './lib.mjs';
+import { WORK, mod } from './lib.mjs';
 
 process.env.PAPERFLOW_DATA = path.join(WORK, 'data-exports');
 process.env.PAPERFLOW_TMP = path.join(WORK, 'tmp-exports');

@@ -14,6 +14,7 @@
     "bridge": "node scripts/agent-bridge.mjs",
     "smoke": "node scripts/smoke.mjs",
     "test": "node --test test/unit.test.mjs test/routes.test.mjs",
+    "lint": "eslint .",
     "check:public": "node scripts/public-sync.mjs",
     "sync:public": "node scripts/public-sync.mjs --sync"
   },
@@ -27,7 +28,12 @@
     "react-dom": "^18.3.1"
   },
   "devDependencies": {
+    "@eslint/js": "^9.39.5",
     "@vitejs/plugin-react": "^4.3.4",
+    "eslint": "^9.39.4",
+    "eslint-plugin-react": "^7.37.5",
+    "eslint-plugin-react-hooks": "^7.1.1",
+    "globals": "^14.0.0",
     "vite": "^5.4.11"
   }
 }

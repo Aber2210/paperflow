@@ -6,7 +6,7 @@ import { scanHubs } from './hub.mjs';
 import { scanArxivAiMention, applyVerify, verifyStale } from './events.mjs';
 import { pumpDigest, saveBrief, digestCounts } from './digest.mjs';
 import { startRun, activeRuns, fallbackStaleWaiting } from '../pipeline/engine.mjs';
-import { mode, routeFor, llmCall, createAgentTask, validateResult } from '../llm/index.mjs';
+import { routeFor, llmCall, createAgentTask } from '../llm/index.mjs';
 import { getPrompt, fill } from '../skills.mjs';
 import { scheduleDue } from './schedule.mjs';
 

@@ -12,7 +12,7 @@
 import crypto from 'node:crypto';
 import { q, q1, run, J, S, now, getSetting, setSetting } from '../db.mjs';
 import { emit } from '../http.mjs';
-import { mode, routeFor, createAgentTask } from '../llm/index.mjs';
+import { routeFor, createAgentTask } from '../llm/index.mjs';
 import { arxivQuery } from './sources.mjs';
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 
@@ -110,7 +110,6 @@ export async function scanArxivAiMention({ since, until, cap = 40 } = {}) {
   const range = `submittedDate:[${day(since)}0000 TO ${day(until)}2359]`;
   const PROOF = '(abs:"Lean" OR abs:"formalization" OR abs:"formalized" OR abs:"proof assistant" OR abs:"Mathlib" OR abs:"machine-verified" OR abs:"computer-verified")';
   const MODELS = '(abs:"Gemini" OR abs:"GPT-6" OR abs:"GPT-5" OR abs:"Claude" OR abs:"AlphaProof" OR abs:"OpenAI" OR abs:"Anthropic" OR abs:"DeepMind" OR abs:"language model")';
-  const CATS = '(cat:math.* OR cat:cs.* OR cat:physics.* OR cat:hep-th OR cat:gr-qc OR cat:quant-ph)';
   let entries = []; const errors = [];
   for (const c of ['math.*', 'cs.*', 'physics.*']) {
     try { entries.push(...await arxivQuery(`${PROOF} AND ${MODELS} AND cat:${c} AND ${range}`, 150)); }

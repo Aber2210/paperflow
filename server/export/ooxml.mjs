@@ -119,7 +119,6 @@ export function pptxFromMarkdown(md, title = 'PaperFlow') {
     files.push([`ppt/slides/_rels/slide${n}.xml.rels`, `${HEAD}<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/></Relationships>`]);
     rels.push(`<Relationship Id="rId${n + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide${n}.xml"/>`);
   });
-  const overrides = files.filter(([k]) => k.endsWith('.xml')).map(([k]) => k).concat(['ppt/presentation.xml', 'ppt/slideMasters/slideMaster1.xml', 'ppt/slideLayouts/slideLayout1.xml', 'ppt/theme/theme1.xml']);
   const ct = (part, type) => `<Override PartName="/${part}" ContentType="${type}"/>`;
   const SLIDE = 'application/vnd.openxmlformats-officedocument.presentationml.';
   return zip({

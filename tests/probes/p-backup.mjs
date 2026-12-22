@@ -7,7 +7,7 @@ import { WORK, REPO, mod } from './lib.mjs';
 process.env.PAPERFLOW_DATA = path.join(WORK, 'data-backup');
 process.env.PAPERFLOW_TMP = path.join(WORK, 'tmp-backup');
 const dbm = await import(mod('server/db.mjs'));
-const { q, q1, run, DATA_DIR } = dbm;
+const { q, q1, run } = dbm;
 const { createPaper } = await import(mod('server/ingest/import.mjs'));
 const { seedEvents } = await import(mod('server/tracker/events.mjs'));
 const { backupZip } = await import(mod('server/export/index.mjs'));

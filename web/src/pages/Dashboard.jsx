@@ -2,13 +2,13 @@
 import React from 'react';
 import { usePoll, fmt, FIELDS } from '../api.js';
 import { useApp, nav } from '../app.jsx';
-import { Card, Stat, Chip, BarRows, StackCols, Donut, Legend, Prog, Btn, Empty } from '../ui.jsx';
+import { Card, Stat, Chip, BarRows, StackCols, Donut, Legend, Btn, Empty } from '../ui.jsx';
 import { MiniFlow } from '../pages/blocks/MiniFlow.jsx';
 
 const STATUS_TONE = { done: 'done', running: 'run', waiting_agent: 'agent', queued: 'wait', failed: 'fail', cancelled: 'idle' };
 
 export default function Dashboard() {
-  const { boot, refreshBoot } = useApp();
+  const { refreshBoot } = useApp();
   const stats = usePoll('/api/stats', 12000); const runs = usePoll('/api/runs?limit=8', 8000); const models = usePoll('/api/models', 15000); const usage = usePoll('/api/usage', 15000);
   const s = stats.data; if (!s) return stats.error ? <div className="empty">统计加载失败：{stats.error}</div> : <div className="empty">正在加载统计…</div>;
   const P = s.papers; const T = s.tracker; const router = s.router;

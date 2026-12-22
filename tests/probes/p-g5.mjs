@@ -2,7 +2,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
-import { WORK, REPO, mod } from './lib.mjs';
+import { WORK, REPO } from './lib.mjs';
 
 const rd = (p) => fs.readFileSync(path.join(REPO, p), 'utf8');
 const out = {};

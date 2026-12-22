@@ -4,12 +4,12 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { Router, json, parseRequest, sendFile, sseInit, emit, HttpError } from './http.mjs';
-import { q, q1, run, J, S, now, uid, getSetting, setSetting, rowToPaper, PAPER_COLS, DATA_DIR, db, tx } from './db.mjs';
-import { importLink, importUpload, getPaper, updatePaper, deletePaper, findExisting } from './ingest/import.mjs';
-import { startRun, runSummary, runSummaries, cancelRun, retryRun, skipNode, activeRuns, activeRunsLite, activeRunCount } from './pipeline/engine.mjs';
-import { routerState, inferTier, chainFor, activeModels, submitAgentTask, validateResult, waitAgentTask, claimNextAgentTask, LEASE_MS, touchAgentPresence, agentPresence, clearAgentPresence } from './llm/index.mjs';
+import { q, q1, run, J, S, now, uid, getSetting, setSetting, rowToPaper, PAPER_COLS, DATA_DIR, tx } from './db.mjs';
+import { importLink, importUpload, getPaper, updatePaper, deletePaper } from './ingest/import.mjs';
+import { startRun, runSummary, runSummaries, cancelRun, retryRun, skipNode, activeRunsLite, activeRunCount } from './pipeline/engine.mjs';
+import { routerState, inferTier, chainFor, activeModels, submitAgentTask, claimNextAgentTask, LEASE_MS, touchAgentPresence, agentPresence, clearAgentPresence } from './llm/index.mjs';
 import { listModels, PROTOCOLS, baseOf, chat } from './llm/providers.mjs';
-import { seed, workflowFor, parseBlocks, getPrompt } from './skills.mjs';
+import { workflowFor, parseBlocks } from './skills.mjs';
 import * as tracker from './tracker/index.mjs';
 import { verifyCandidate, labs } from './tracker/sources.mjs';
 import * as hub from './tracker/hub.mjs';
@@ -390,7 +390,6 @@ const statsPayload = memo(5000, () => {
   const by = (sql, ...a) => q(sql, ...a);
   // 只取 3 个分数（idx_papers_scores 覆盖索引）：原先 SELECT reading 要读出 61 行的大 JSON（实测 3.3s）
   const scores = q("SELECT json_extract(reading,'$.innovation') innovation, json_extract(reading,'$.reproducibility.overall') repro, json_extract(reading,'$.importance') importance FROM papers WHERE reading IS NOT NULL");
-  const month = (d) => (d || '').slice(0, 7);
   const months = by(`SELECT substr(COALESCE(published_date, created_at),1,7) m, source, COUNT(*) n FROM papers GROUP BY m, source ORDER BY m DESC LIMIT 24`);
   const bucket = {}; for (const r of months) { bucket[r.m] = bucket[r.m] || { m: r.m, manual: 0, tracker: 0 }; bucket[r.m][r.source === 'tracker' ? 'tracker' : 'manual'] = r.n; }
   const dist = (arr, f) => arr.reduce((m, x) => { const k = f(x); if (k) m[k] = (m[k] || 0) + 1; return m; }, {});
