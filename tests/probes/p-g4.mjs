@@ -28,8 +28,16 @@ out.parseOpenAlex = ['https://openalex.org/W2741809807', 'https://api.openalex.o
   dbm.setSetting('tracker.schedule', { enabled: true, time: '00:00', lookbackDays: 21, progressFeed: false, github: false, hubs: false, eventDiscovery: false });
   const realFetch = globalThis.fetch;
   globalThis.fetch = async () => { throw new Error('stub-offline'); };
-  const t0 = Date.now();
-  await trk.tick();
+  // tick 的到期判定依赖本地时刻（time='00:00' 在 09:00 前不会触发）：把“现在”固定在当天 12:00，避免 CI 在不同时区/时刻运行导致漏扫
+  const realDate = globalThis.Date;
+  const fixedNow = new realDate(); fixedNow.setHours(12, 0, 0, 0);
+  class FixedDate extends realDate {
+    constructor(...a) { if (a.length === 0) super(fixedNow.getTime()); else super(...a); }
+    static now() { return fixedNow.getTime(); }
+  }
+  const t0 = realDate.now();
+  globalThis.Date = FixedDate;
+  try { await trk.tick(); } finally { globalThis.Date = realDate; }
   const lastAt = dbm.getSetting('tracker.lastScanAt', null);
   const last = dbm.getSetting('tracker.lastScan', null);
   dbm.setSetting('tracker.schedule', { enabled: false, time: '00:00' });
@@ -37,7 +45,7 @@ out.parseOpenAlex = ['https://openalex.org/W2741809807', 'https://api.openalex.o
   await trk.tick();
   const lastAtDisabled = dbm.getSetting('tracker.lastScanAt', null);
   globalThis.fetch = realFetch;
-  out.tick_no_backfill = { backfilled: dbm.getSetting('tracker.backfilled', null), enabled_ran_scan: !!lastAt, lastScanAt: lastAt, hasLastScan: !!last, errors: last?.errors, ms: Date.now() - t0, disabled_ran_scan: !!lastAtDisabled };
+  out.tick_no_backfill = { backfilled: dbm.getSetting('tracker.backfilled', null), enabled_ran_scan: !!lastAt, lastScanAt: lastAt, hasLastScan: !!last, errors: last?.errors, ms: realDate.now() - t0, disabled_ran_scan: !!lastAtDisabled };
 }
 
 // ---------- F-28 OpenAlex 链接 + arXiv e-print（mock fetch，不联网） ----------
