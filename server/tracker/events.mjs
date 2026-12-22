@@ -13,6 +13,7 @@ import crypto from 'node:crypto';
 import { q, q1, run, J, S, now, getSetting, setSetting } from '../db.mjs';
 import { emit } from '../http.mjs';
 import { routeFor, createAgentTask } from '../llm/index.mjs';
+import { scheduleMathSync } from '../mathuniverse.mjs';
 import { arxivQuery } from './sources.mjs';
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 
@@ -55,26 +56,50 @@ export function saveEvent(patch) {
   if (cur) { const sets = Object.keys(clean).map(k => `${k}=?`); if (!sets.length) return mapRow(q1('SELECT * FROM tracker_events WHERE id=?', id)); run(`UPDATE tracker_events SET ${sets.join(',')}, updated_at=? WHERE id=?`, ...Object.values(clean), now(), id); }
   else { const keys = Object.keys(clean); run(`INSERT INTO tracker_events(${keys.join(',')}) VALUES(${keys.map(() => '?').join(',')})`, ...keys.map(k => clean[k])); }
   const ev = mapRow(q1('SELECT * FROM tracker_events WHERE id=?', id));
-  if (ev.stage !== 'dismissed') autoLink(ev);
+  if (ev.stage !== 'dismissed') scheduleAutoLink(ev);
   invalidateEventsCache();
+  if (ev.stage !== 'candidate') scheduleMathSync();
   return mapRow(q1('SELECT * FROM tracker_events WHERE id=?', id));
 }
-export function deleteEvent(id) { run('DELETE FROM tracker_events WHERE id=?', id); invalidateEventsCache(); }
+export function deleteEvent(id) { run('DELETE FROM tracker_events WHERE id=?', id); invalidateEventsCache(); scheduleMathSync(); }
 export const getEvent = (id) => mapRow(q1('SELECT * FROM tracker_events WHERE id=?', id));
 
 // ---------- 自动关联：按正则在集合仓库条目 + 论文库里找相关材料 ----------
+// R8-P1-03：同步保存路径不再扫 833 hub + 329 篇已读论文（实测 0.36–0.55s）；改为去抖合并后台执行，
+// 候选摘要在进程内缓存 60s（论文库 329 篇回表是主要耗时），批量更新后显式失效列表缓存。
+let _linkCand = { at: 0, hubs: null, papers: null };
+let _autoTimer = null; const _autoPending = new Map();
+function linkCandidates() {
+  if (Date.now() - _linkCand.at < 60000 && _linkCand.hubs && _linkCand.papers) return _linkCand;
+  _linkCand = {
+    at: Date.now(),
+    hubs: q("SELECT t.paper_id id, COALESCE(p.title,'') title, json_extract(t.payload,'$.family.title') ftitle FROM tracker_items t LEFT JOIN papers p ON p.id=t.paper_id WHERE t.kind='hub'"),
+    papers: q("SELECT p.id, p.title, COALESCE(p.abstract,'') abstract FROM papers p WHERE p.status IN ('read','done','reading') AND COALESCE(p.import_type,'')<>'hub'"),
+  };
+  return _linkCand;
+}
 export function autoLink(ev) {
   let re; try { re = ev.match ? new RegExp(ev.match, 'i') : null; } catch { re = null; }
   const ids = [];
   if (re) {
-    for (const r of q("SELECT t.paper_id id, COALESCE(p.title,'') title, json_extract(t.payload,'$.family.title') ftitle FROM tracker_items t LEFT JOIN papers p ON p.id=t.paper_id WHERE t.kind='hub'")) {
-      if (re.test(r.title) || re.test(r.ftitle || '')) ids.push(r.id);
-    }
-    for (const r of q("SELECT p.id, p.title, COALESCE(p.abstract,'') abstract FROM papers p WHERE COALESCE(p.import_type,'')<>'hub' AND p.status IN ('read','done','reading')")) {
-      if (re.test(r.title || '') || re.test(r.abstract)) ids.push(r.id);
-    }
+    const cand = linkCandidates();
+    for (const r of cand.hubs) if (re.test(r.title) || re.test(r.ftitle || '')) ids.push(r.id);
+    for (const r of cand.papers) if (re.test(r.title || '') || re.test(r.abstract)) ids.push(r.id);
   }
   run('UPDATE tracker_events SET auto_ids=? WHERE id=?', S([...new Set(ids)]), ev.id);
+}
+function scheduleAutoLink(ev) {
+  if (!ev?.match || !ev.id) return;
+  _autoPending.set(ev.id, { id: ev.id, match: ev.match });
+  if (_autoTimer) return;
+  _autoTimer = setTimeout(() => {
+    _autoTimer = null;
+    const batch = [..._autoPending.values()]; _autoPending.clear();
+    let touched = false;
+    for (const e of batch) { try { autoLink(e); touched = true; } catch (err) { console.error('[events] autoLink', err.message); } }
+    if (touched) invalidateEventsCache();
+  }, 150);
+  _autoTimer.unref?.();
 }
 
 // 列表响应缓存：事件台账 ~700 条 / 约 2.4MB，前端两个面板（30s / 60s）轮询 + 切 Tab 都会打这里，
@@ -83,11 +108,14 @@ let _listCache = null;
 export function invalidateEventsCache() { _listCache = null; }
 export function listEvents(query = {}) {
   const key = JSON.stringify(query);
-  if (_listCache && _listCache.key === key && Date.now() - _listCache.at < 8000) return _listCache.val;
+  if (_listCache && _listCache.key === key && Date.now() - _listCache.at < 65000) return _listCache.val;
   const where = []; const p = [];
   if (query.stage) { where.push('stage=?'); p.push(query.stage); } else where.push("stage<>'dismissed'");
   if (query.q) { where.push('(problem LIKE ? OR lead LIKE ? OR ai LIKE ? OR status LIKE ? OR gap LIKE ?)'); p.push(`%${query.q}%`, `%${query.q}%`, `%${query.q}%`, `%${query.q}%`, `%${query.q}%`); }
-  const rows = q(`SELECT * FROM tracker_events ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY sort, date DESC`, ...p).map(mapRow);
+  const W = where.length ? 'WHERE ' + where.join(' AND ') : '';
+  const lim = query.limit ? Math.max(1, Math.min(1000, +query.limit || 200)) : 0;
+  const off = lim ? Math.max(0, +query.offset || 0) : 0;
+  const rows = q(`SELECT * FROM tracker_events ${W} ORDER BY sort, date DESC${lim ? ' LIMIT ? OFFSET ?' : ''}`, ...p, ...(lim ? [lim, off] : [])).map(mapRow);
   const want = [...new Set(rows.flatMap(r => [...r.paper_ids, ...r.auto_ids]))];
   const ph = want.map(() => '?').join(',');
   // 原先一条 SQL：papers LEFT JOIN tracker_items(kind='hub') + json_extract(reading,'$.one_line')。
@@ -96,8 +124,13 @@ export function listEvents(query = {}) {
   const papers = want.length ? Object.fromEntries(q(`SELECT p.id, p.title, p.status, p.arxiv_id, p.import_type, p.pages, p.collections, p.one_line FROM papers p WHERE p.id IN (${ph})`, ...want).map(r => [r.id, { ...r, tkind: null, role: null }])) : {};
   if (want.length) for (const r of q(`SELECT t.paper_id, json_extract(t.payload,'$.role') role FROM tracker_items t WHERE t.kind='hub' AND t.paper_id IN (${ph})`, ...want)) { const x = papers[r.paper_id]; if (x) { x.tkind = 'hub'; x.role = r.role; } }
   const stats = { verified: 0, seed: 0, candidate: 0, linked: 0 };
-  for (const r of rows) { stats[r.stage] = (stats[r.stage] || 0) + 1; if (r.auto_ids.length) stats.linked++; }
-  const val = { items: rows.map(r => ({ ...r, auto_ids: undefined, payload: r.stage === 'candidate' ? { arxiv_id: r.payload?.arxiv_id || null, abstract: r.payload?.abstract || null } : undefined, papers: [...r.paper_ids, ...r.auto_ids].map(id => papers[id]).filter(Boolean) })), stats, verify: VERIFY, channel: CHANNEL, stage: STAGE, lastScan: getSetting('tracker.eventScan', null) };
+  if (lim) {
+    // 分页时统计仍覆盖全部匹配事件（不因当前页截断而错报）
+    for (const r of q(`SELECT stage, COUNT(*) n, SUM(CASE WHEN COALESCE(auto_ids,'') NOT IN ('','[]') THEN 1 ELSE 0 END) linked FROM tracker_events ${W} GROUP BY stage`, ...p)) {
+      stats[r.stage] = (stats[r.stage] || 0) + r.n; if (r.linked) stats.linked += r.linked;
+    }
+  } else for (const r of rows) { stats[r.stage] = (stats[r.stage] || 0) + 1; if (r.auto_ids.length) stats.linked++; }
+  const val = { items: rows.map(r => ({ ...r, auto_ids: undefined, payload: r.stage === 'candidate' ? { arxiv_id: r.payload?.arxiv_id || null, abstract: r.payload?.abstract || null } : undefined, papers: [...r.paper_ids, ...r.auto_ids].map(id => papers[id]).filter(Boolean) })), stats, verify: VERIFY, channel: CHANNEL, stage: STAGE, lastScan: getSetting('tracker.eventScan', null), ...(lim ? { limit: lim, offset: off } : {}) };
   _listCache = { key, at: Date.now(), val };
   return val;
 }

@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { Router, json, parseRequest, sendFile, sseInit, emit, HttpError } from './http.mjs';
+import { Router, json, parseRequest, sendFile, sendBuffer, sseInit, emit, HttpError } from './http.mjs';
 import { q, q1, run, J, S, now, uid, getSetting, setSetting, rowToPaper, PAPER_COLS, DATA_DIR, tx } from './db.mjs';
 import { importLink, importUpload, getPaper, updatePaper, deletePaper } from './ingest/import.mjs';
 import { startRun, runSummary, runSummaries, cancelRun, retryRun, skipNode, setRunRoute, cleanupPendingAgentTasks, activeRunsLite, activeRunCount } from './pipeline/engine.mjs';
@@ -15,7 +15,7 @@ import * as tracker from './tracker/index.mjs';
 import { verifyCandidate, labs } from './tracker/sources.mjs';
 import * as hub from './tracker/hub.mjs';
 import * as events from './tracker/events.mjs';
-import { exportPaper, bibtexOne, csvHead, csvLine, exportPapers, risOne, zoteroJson } from './export/index.mjs';
+import { exportPaper, bibtexOne, csvHead, csvLine, exportPapers, EXPORT_LIMIT, risOne, zoteroJson } from './export/index.mjs';
 import * as search from './search.mjs';
 import { lookupMetadata } from './tracker/metasources.mjs';
 
@@ -63,6 +63,8 @@ router.put('/api/settings', H(async (req) => {
     if (MATH_SETTING_KEYS.has(k)) touchedMath = true;
   }
   const out = publicSettings();
+  // 调度/实验室等设置变化后概览缓存立即失效（TTL 已对齐轮询周期，避免保存后仍读旧概览）
+  tracker.invalidateOverview();
   // 展示相关设置更新后立即同步到 /math-universe/main.html（R5-4 单源）；失败不影响设置保存，摘要放 _sync
   if (touchedMath) { try { out._sync = syncMathUniverse({ manual: true }); } catch (e) { out._sync = { ok: false, error: e.message }; } }
   return out;
@@ -79,7 +81,7 @@ function paperFilter(query) {
   if (query.tag) { where.push('tags LIKE ?'); p.push(`%"${query.tag}"%`); }
   if (query.import_type) { where.push('import_type=?'); p.push(query.import_type); }
   if (query.ids) { const ids = String(query.ids).split(','); where.push(`id IN (${ids.map(() => '?').join(',')})`); p.push(...ids); }
-  if (query.q) { const m = q('SELECT paper_id FROM papers_fts WHERE papers_fts MATCH ?', `"${String(query.q).replace(/["'*]/g, ' ').trim()}"*`).map(r => r.paper_id); where.push(`(id IN (${m.length ? m.map(() => '?').join(',') : "''"}) OR title LIKE ? OR title_zh LIKE ?)`); p.push(...m, `%${query.q}%`, `%${query.q}%`); }
+  if (query.q) { const fq = String(query.q).replace(/["'*]/g, ' ').trim(); where.push('(id IN (SELECT paper_id FROM papers_fts WHERE papers_fts MATCH ?) OR title LIKE ? OR title_zh LIKE ?)'); p.push(`"${fq}"*`, `%${query.q}%`, `%${query.q}%`); }
   return { W: where.join(' AND '), p, order: SORTS[query.sort] || SORTS.created };
 }
 // 列表窄列：不取 reading / meta / figures（单篇 reading 平均 80KB，20 篇响应 1.2–2.4MB，序列化 + 前端解析都贵）；
@@ -135,23 +137,39 @@ router.delete('/api/papers/:id', H((req, res, params) => { deletePaper(params.id
 router.get('/api/papers/:id/pdf', H((req, res, params) => { const raw = q1('SELECT pdf_path FROM papers WHERE id=?', params.id); need(raw?.pdf_path && fs.existsSync(raw.pdf_path), '没有 PDF 文件', 404); res.writeHead(200, { 'Content-Type': 'application/pdf', 'Content-Length': fs.statSync(raw.pdf_path).size, 'Content-Disposition': 'inline' }); const rs = fs.createReadStream(raw.pdf_path); rs.on('error', () => res.destroy()); res.on('close', () => rs.destroy()); rs.pipe(res); return { __raw: true }; }));
 router.get('/api/papers/:id/tex', H((req, res, params) => { const raw = q1('SELECT tex_path, title FROM papers WHERE id=?', params.id); need(raw?.tex_path && fs.existsSync(raw.tex_path), '没有 TeX 源码包', 404); sendFile(res, raw.tex_path, (raw.title || 'source').replace(/[\\/:*?"<>|]+/g, '_') + '.tar.gz', 'application/gzip'); return { __raw: true }; }));
 router.get('/api/papers/:id/doc', H((req, res, params, query) => { const doc = J(q1('SELECT doc FROM docs WHERE paper_id=?', params.id)?.doc, null); need(doc, '尚未解析文档', 404); if (query.page) return { page: +query.page, text: doc.pages?.[+query.page - 1] || '' }; if (query.section) return { section: doc.sections.find(s => s.id === query.section), blocks: doc.blocks.filter(b => b.section === query.section) }; return { sections: doc.sections, figures: doc.figures, stats: doc.stats, source: doc.source, pages: doc.pages?.length }; }));
-router.get('/api/papers/:id/export', H((req, res, params, query) => { const p = fullPaper(params.id); need(p, '论文不存在', 404); if (query.inline === 'md') { const out = exportPaper(p, 'md'); res.writeHead(200, { 'Content-Type': out.mime }); res.end(out.buf); return { __raw: true }; } const out = exportPaper(p, query.format || 'md'); sendFile(res, tmpPath(out.buf, out.name), out.name, out.mime); return { __raw: true }; }));
+router.get('/api/papers/:id/export', H((req, res, params, query) => { const p = fullPaper(params.id); need(p, '论文不存在', 404); const out = exportPaper(p, query.format || 'md'); sendBuffer(res, out.buf, out.mime, out.name, query.inline === 'md'); return { __raw: true }; }));
 // 导出文件落盘：文件名由作者/标题拼成（外部可控），必须 basename + 目录断言。
 // 实测 '文献精读_..\..\..\evil_2024_tag.md' 曾可写到 data/ 之外（台账 S-03）。
-const tmpPath = (buf, name) => {
-  const dir = path.join(DATA_DIR, 'backups');
-  const file = path.join(dir, path.basename(String(name || 'export.bin')));
-  if (!file.startsWith(dir + path.sep)) throw new Error('非法的导出文件名');
-  fs.writeFileSync(file, buf); return file;
-};
+// R8-P2-10：单篇导出改为内存直接回传（sendBuffer），不再在 data/backups 残留临时文件。
 // force: 'model' | 'agent' —— 界面上「手动解读」按钮用，可对任意论文强制指定解读通道
 router.post('/api/papers/:id/analyze', H(async (req, res, params) => { need(getPaper(params.id), '论文不存在', 404); const body = await parseRequest(req); return startRun(params.id, { skillId: body.skillId, reread: !!body.reread, trigger: body.trigger || 'manual', force: body.force === 'model' || body.force === 'agent' ? body.force : undefined }); }));
 // 全量导出：走窄列（不含 meta/reading/figures）并逐行写出。
 // 原先复用 listPapers(size:2000)，而 listPapers 把 size 夹到 200 —— 「导出全部」实际只有 200 条（台账 F-01）。
-router.get('/api/papers/export', H((req, res, params, query) => {
+router.get('/api/papers/export', H(async (req, res, params, query) => {
   const fmt = query.format || 'bibtex';
   const { W, p, order } = paperFilter(query);
-  if (fmt === 'json') return exportPapers(W, p, order, { withReading: true });
+  // JSON 导出流式逐批写出（R8-P1-08）：物化列 + 每批 100 行读取、逐行序列化并按背压等待 drain，
+  // 避免 2000 篇含 reading ~80MB 一次 stringify + H 包装二次整包序列化。
+  if (fmt === 'json') {
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.write('[');
+    let first = true, written = 0;
+    const CHUNK = 100;
+    while (written < EXPORT_LIMIT && !res.destroyed) {
+      const chunkSize = Math.min(CHUNK, EXPORT_LIMIT - written);
+      const rows = exportPapers(W, p, order, { withReading: true, limit: chunkSize, offset: written });
+      if (!rows.length) break;
+      for (const r of rows) {
+        const s = JSON.stringify(r);
+        const okWrite = res.write((first ? '' : ',') + s);
+        if (okWrite === false && typeof res.once === 'function') await new Promise(resolve => { res.once('drain', resolve); res.once('close', resolve); });
+        first = false;
+      }
+      written += rows.length;
+      if (rows.length < chunkSize) break;
+    }
+    res.end(']'); return { __raw: true };
+  }
   const rows = exportPapers(W, p, order);
   if (fmt === 'ris') {
     res.writeHead(200, { 'Content-Type': 'application/x-research-info-systems; charset=utf-8', 'Content-Disposition': "attachment; filename*=UTF-8''paperflow.ris" });
@@ -160,7 +178,14 @@ router.get('/api/papers/export', H((req, res, params, query) => {
   }
   if (fmt === 'zotero') {
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Content-Disposition': "attachment; filename*=UTF-8''paperflow-zotero.json" });
-    res.end(JSON.stringify(zoteroJson(rows), null, 2)); return { __raw: true };
+    res.write('[');
+    let first = true;
+    for (const item of zoteroJson(rows)) {
+      const okWrite = res.write((first ? '' : ',') + JSON.stringify(item));
+      if (okWrite === false && typeof res.once === 'function') await new Promise(resolve => { res.once('drain', resolve); res.once('close', resolve); });
+      first = false;
+    }
+    res.end(']'); return { __raw: true };
   }
   res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Content-Disposition': `attachment; filename*=UTF-8''paperflow-${fmt}.${fmt === 'bibtex' ? 'bib' : 'csv'}` });
   if (fmt === 'bibtex') { rows.forEach((x, i) => res.write((i ? '\n\n' : '') + bibtexOne(x))); res.write('\n'); }
@@ -172,7 +197,9 @@ router.get('/api/papers/export', H((req, res, params, query) => {
 router.get('/api/collections', H(() => q('SELECT c.* FROM collections c ORDER BY c.sort, c.created_at').map(c => ({ ...c, n: q1("SELECT COUNT(*) n FROM papers WHERE collections LIKE ?", `%"${c.id}"%`).n }))));
 router.post('/api/collections', H(async (req) => { const b = await parseRequest(req); need(b.name, '分类名称必填'); const id = uid('c_'); run('INSERT INTO collections(id,name,kind,color,icon,description,created_at) VALUES(?,?,?,?,?,?,?)', id, b.name, b.kind || 'manual', b.color || '#6366f1', b.icon || '📁', b.description || '', now()); return q1('SELECT * FROM collections WHERE id=?', id); }));
 router.put('/api/collections/:id', H(async (req, res, params) => { const b = (await parseRequest(req)) || {}; need(q1('SELECT id FROM collections WHERE id=?', params.id), '分类不存在', 404); const cols = ['name', 'color', 'icon', 'description', 'sort']; const sets = [], vals = []; for (const k of cols) if (b[k] !== undefined) { sets.push(`${k}=?`); vals.push(b[k]); } if (sets.length) run(`UPDATE collections SET ${sets.join(',')} WHERE id=?`, ...vals, params.id); return q1('SELECT * FROM collections WHERE id=?', params.id); }));
-router.delete('/api/collections/:id', H((req, res, params) => { tx(() => { for (const p of q('SELECT id, collections FROM papers')) { const c = J(p.collections, []); if (c.includes(params.id)) run('UPDATE papers SET collections=?, updated_at=? WHERE id=?', S(c.filter(x => x !== params.id)), now(), p.id); } run('DELETE FROM collections WHERE id=?', params.id); }); return { ok: true }; }));
+// R8-P2-06：用 SQLite JSON1 原地过滤集合成员，只更新真正含该集合的行且不改 updated_at
+// （原先全表读 papers + JS parse + 逐行 UPDATE 并刷新 updated_at，会让 13,913 行向量/缓存全部失效）。
+router.delete('/api/collections/:id', H((req, res, params) => { tx(() => { run("UPDATE papers SET collections = (SELECT json_group_array(value) FROM json_each(papers.collections) WHERE value <> ?) WHERE collections LIKE ? AND json_valid(collections)", params.id, `%"${params.id}"%`); run('DELETE FROM collections WHERE id=?', params.id); }); return { ok: true }; }));
 
 // ---------- 导入 ----------
 // collections：导入时直接打集合标签。事件台账的材料传 ['inbox','event-materials']，这样它不会被归成「手动导入」，
@@ -206,7 +233,7 @@ router.post('/api/runs/:id/cancel', H((req, res, params) => cancelRun(params.id)
 router.post('/api/runs/:id/skip', H(async (req, res, params) => skipNode(params.id, (await parseRequest(req)).node)));
 // 运行中手动切换通道（R5-3）：model ↔ agent，立即生效（waiting_agent 转 model 会交还 pending 任务并续跑）
 router.post('/api/runs/:id/route', H(async (req, res, params) => setRunRoute(params.id, (await parseRequest(req)).route)));
-router.get('/api/runs/:id/export', H((req, res, params, query) => { const r = q1('SELECT paper_id FROM runs WHERE id=?', params.id); const p = fullPaper(r?.paper_id); need(p?.reading, '运行尚未产出精读内容', 404); const out = exportPaper(p, query.format || 'md'); sendFile(res, tmpPath(out.buf, out.name), out.name, out.mime); return { __raw: true }; }));
+router.get('/api/runs/:id/export', H((req, res, params, query) => { const r = q1('SELECT paper_id FROM runs WHERE id=?', params.id); const p = fullPaper(r?.paper_id); need(p?.reading, '运行尚未产出精读内容', 404); const out = exportPaper(p, query.format || 'md'); sendBuffer(res, out.buf, out.mime, out.name); return { __raw: true }; }));
 
 // ---------- Provider / 模型 ----------
 router.get('/api/providers', H(() => q('SELECT * FROM providers ORDER BY sort, created_at').map(p => ({ ...cleanProvider(p), models: q('SELECT * FROM models WHERE provider_id=? ORDER BY rowid', p.id).map(m => ({ ...m, effective_tier: m.tier === 'auto' || !m.tier ? inferTier(m.id, m.context_window) : m.tier })) }))));
@@ -237,7 +264,7 @@ router.put('/api/models', H(async (req) => { const b = await parseRequest(req); 
 router.delete('/api/models', H(async (req, res, params, query) => { const b = { ...await parseRequest(req), ...query }; run('DELETE FROM models WHERE provider_id=? AND id=?', b.providerId, b.id); return { ok: true }; }));
 // 3.9 万行（8.5MB）原来被扫 4 遍（COUNT/SUM×2、byModel、byDay、recent）≈ 250ms，仪表盘每 15s 轮询。
 // 现在：byModel / byDay 走覆盖索引 idx_llm_calls_agg / idx_llm_calls_day，总量由 byModel 结果求和（不再全表 SUM）；8s 内多标签页共享。
-const usagePayload = memo(8000, () => {
+const usagePayload = memo(16000, () => {
   const byModel = q('SELECT provider, model, tier, COUNT(*) calls, SUM(tokens_in) tokens_in, SUM(tokens_out) tokens_out, SUM(ok) ok, AVG(ms) avg_ms, COALESCE(SUM(cost),0) cost FROM llm_calls GROUP BY provider, model ORDER BY calls DESC');
   const calls = { c: 0, i: 0, o: 0, ok: 0, cost: 0 };
   for (const r of byModel) { calls.c += r.calls; calls.i += r.tokens_in || 0; calls.o += r.tokens_out || 0; calls.ok += r.ok || 0; calls.cost += r.cost || 0; }
@@ -258,7 +285,7 @@ router.post('/api/rag/ask', H(async (req) => {
   need(question, '请提供问题');
   return search.ragAsk(question, { topK: b.topK, useLlm: b.useLlm !== false });
 }));
-router.post('/api/search/reindex', H(() => ({ ok: true, changed: search.syncVectors(), ...search.searchStats() })));
+router.post('/api/search/reindex', H(async () => ({ ok: true, changed: await search.syncVectorsAsync(), ...search.searchStats() })));
 
 // ---------- 多源元数据（R4-2）：Crossref / Semantic Scholar / PubMed / DBLP / OpenReview ----------
 router.get('/api/metadata/lookup', H(async (req, res, params, query) => {
@@ -332,7 +359,18 @@ router.get('/api/agent/tasks/:id', H((req, res, params) => { touchAgentPresence(
 router.post('/api/agent/tasks/:id/submit', H(async (req, res, params) => { const b = await parseRequest(req); const text = b.result ?? b.text; const r = await submitAgentTask(params.id, text, b.reviewer || 'agent', { agent: agentOf(req, b) }); touchAgentPresence({ source: 'api:submit' }); const t = q1('SELECT * FROM agent_tasks WHERE id=?', params.id); if (t) { tracker.onAgentTaskSubmitted(t, J(t.result)?.data); emit('agent', 'task', { id: t.id, status: 'done' }); } return r; }));
 router.post('/api/agent/tasks/:id/cancel', H((req, res, params) => { run("UPDATE agent_tasks SET status='cancelled' WHERE id=? AND status='pending'", params.id); return { ok: true }; }));
 // 交还 provider：只把任务标 handed_over，不续 Agent 会话租约（续约会让 mode 继续停留在 agent，与「交还模型」相反）
-router.post('/api/agent/handover', H(async (req) => { const b = await parseRequest(req); const ids = b.ids || q("SELECT id FROM agent_tasks WHERE status='pending'").map(t => t.id); for (const id of ids) run("UPDATE agent_tasks SET status='handed_over' WHERE id=? AND status='pending'", id); return { ok: true, count: ids.length, mode: routerState().mode }; }));
+router.post('/api/agent/handover', H(async (req) => {
+  const b = await parseRequest(req);
+  const ids = Array.isArray(b.ids) && b.ids.length ? b.ids.map(String) : q("SELECT id FROM agent_tasks WHERE status='pending'").map(t => t.id);
+  // 单条批量 UPDATE（R8-P2-16）：不再逐条 autocommit
+  tx(() => {
+    if (Array.isArray(b.ids) && b.ids.length) {
+      const ph = ids.map(() => '?').join(',');
+      run(`UPDATE agent_tasks SET status='handed_over' WHERE status='pending' AND id IN (${ph})`, ...ids);
+    } else run("UPDATE agent_tasks SET status='handed_over' WHERE status='pending'");
+  });
+  return { ok: true, count: ids.length, mode: routerState().mode };
+}));
 // 清理过期待认领任务（R5-3）：默认按 agent.taskTtlHours（默认 24h）取消/交还旧 pending，并回收无执行器的孤儿等待运行；body {olderThanHours, all:true}
 router.post('/api/agent/cleanup', H(async (req) => { const b = (await parseRequest(req)) || {}; return cleanupPendingAgentTasks({ ...b, handoverBound: b.handover === true }); }));
 router.get('/api/agent/export', H((req, res, params, query) => { const items = q("SELECT * FROM agent_tasks WHERE status='pending' ORDER BY created_at").map(t => ({ id: t.id, node: t.node_key, title: t.title, instruction: t.instruction })); res.writeHead(200, { 'Content-Type': 'application/x-ndjson; charset=utf-8', 'Content-Disposition': `attachment; filename="paperflow-agent-tasks.ndjson"` }); res.end(items.map(i => JSON.stringify(i)).join('\n')); return { __raw: true }; }));
@@ -380,7 +418,7 @@ router.post('/api/tracker/digest', H(async () => { const r = await tracker.pumpD
 router.get('/api/tracker/repos', H((req, res, params, query) => { const w = query.org ? "WHERE org=?" : ''; const p = query.org ? [query.org] : []; return { items: q(`SELECT * FROM github_repos ${w} ORDER BY pushed_at DESC LIMIT 120`, ...p), orgs: [...new Set(q('SELECT org FROM github_repos').map(r => r.org))] }; }));
 // 覆盖审计每次载入 1.29 万条 tracker_items 并逐行 JSON.parse（warm ~150ms，HTTP 0.4–1.3s），追踪页每 15s 轮询一次（不管当前在哪个 Tab）。
 // 20s 缓存 + 前端降频后，同一窗口内多标签页共享一份结果。
-const auditPayload = memo(20000, () => {
+const auditPayload = memo(32000, () => {
   const all = q("SELECT * FROM tracker_items WHERE kind='paper'").map(r => ({ ...r, payload: J(r.payload, {}) }));
   const single = new Map(); const bySource = {}; const byReason = {};
   for (const it of all) { const s = it.payload.sources || [it.payload.source]; for (const x of s) bySource[x] = (bySource[x] || 0) + 1; byReason[it.status + ':' + it.reason] = (byReason[it.status + ':' + it.reason] || 0) + 1; if (s.length === 1) single.set(s[0], (single.get(s[0]) || 0) + 1); }
@@ -450,8 +488,10 @@ router.get('/api/graph', H((req, res, params, query) => {
 }));
 
 // ---------- 统计 ----------
-// 5s 缓存：仪表盘 6s、设置页 15s 轮询同一个重聚合（warm ~300ms / 冷页 1.5–9.7s），多标签页共享同一份结果
-const statsPayload = memo(5000, () => {
+// 5s→16s 缓存：与仪表盘 12s / 设置页 15s 轮询对齐（R8-P1-04），写操作走 table 级失效或下次自然刷新
+// 附件目录大小单独 120s 缓存（每次统计 1,610 文件 readdir+stat 72–85ms），保持 number 类型
+const pdfsSizeMB = memo(120000, () => { try { const dir = path.join(DATA_DIR, 'pdfs'); let bytes = 0; for (const f of fs.readdirSync(dir)) { try { const s = fs.statSync(path.join(dir, f)); if (s.isFile()) bytes += s.size; } catch { /* 单个附件 stat 失败不影响汇总 */ } } return +(bytes / 1048576).toFixed(2); } catch { return 0; } });
+const statsPayload = memo(16000, () => {
   const c = (sql, ...a) => q1(sql, ...a)?.c || 0;
   const by = (sql, ...a) => q(sql, ...a);
   // 只取 3 个分数（idx_papers_scores 覆盖索引）：原先 SELECT reading 要读出 61 行的大 JSON（实测 3.3s）
@@ -461,8 +501,8 @@ const statsPayload = memo(5000, () => {
   const dist = (arr, f) => arr.reduce((m, x) => { const k = f(x); if (k) m[k] = (m[k] || 0) + 1; return m; }, {});
   const t = tracker.trackerOverview();
   const dbPath = DATA_DIR + '/paperflow.sqlite';
-  // 附件目录实际占用（MB）：此前写成 COUNT(*) * 0 恒为 0（台账 ee7673）
-  const pdfsMB = (() => { try { const dir = path.join(DATA_DIR, 'pdfs'); let bytes = 0; for (const f of fs.readdirSync(dir)) { try { const s = fs.statSync(path.join(dir, f)); if (s.isFile()) bytes += s.size; } catch { /* 单个附件 stat 失败不影响汇总 */ } } return +(bytes / 1048576).toFixed(2); } catch { return 0; } })();
+  // 附件目录实际占用（MB）：此前写成 COUNT(*) * 0 恒为 0（台账 ee7673）；单独长缓存避免每次 stats 扫目录
+  const pdfsMB = pdfsSizeMB();
   return {
     papers: { total: c('SELECT COUNT(*) c FROM papers'), manual: c("SELECT COUNT(*) c FROM papers WHERE source='manual'"), tracker: c("SELECT COUNT(*) c FROM papers WHERE source='tracker'"), read: c("SELECT COUNT(*) c FROM papers WHERE status='read'"), reading: c("SELECT COUNT(*) c FROM papers WHERE status IN ('queued','reading')"), withPdf: c('SELECT COUNT(*) c FROM papers WHERE pdf_path IS NOT NULL') },
     byField: by('SELECT field k, COUNT(*) n FROM papers WHERE field IS NOT NULL GROUP BY field'), byLab: by('SELECT lab k, COUNT(*) n FROM papers WHERE lab IS NOT NULL GROUP BY lab'), byStatus: by('SELECT status k, COUNT(*) n FROM papers GROUP BY status'),

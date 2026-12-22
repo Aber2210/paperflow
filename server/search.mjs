@@ -3,12 +3,13 @@
 //   - 语义侧：零依赖本地哈希向量（英文词 + 中文二元组，96 维，L2 归一化），落盘在 paper_vectors；
 //   - 融合：RRF（Reciprocal Rank Fusion，k=60），无需调参即可合并两路分数；
 //   - 问答：检索 top-K 论文摘要/要点 → 有模型走 llmCall（计入用量/预算），无模型/失败/假模型走抽取式回答，始终带引用编号。
-import { q, q1, run, tx } from './db.mjs';
+import { q, q1, run, tx, getSetting, setSetting } from './db.mjs';
 import { llmCall } from './llm/index.mjs';
 
 export const EMBED_DIM = 96;
 export const EMBED_VER = 1;
 const CACHE_TTL_MS = 30000;
+const VEC_BATCH = 200;
 let vecCache = null; let vecCacheAt = 0;
 
 const STOP = new Set('the a an of and or to in for on with by is are was were be been this that these those we our their its it as at from into not no than then which where when what how if such can may might using used use via per each both between within based'.split(' '));
@@ -54,22 +55,118 @@ export function cosine(a, b) {
 
 const vectorText = (p) => [p.title, p.title, p.abstract, p.one_line, Array.isArray(p.tags) ? p.tags.join(' ') : p.tags].filter(Boolean).join('\n');
 
-// 同步向量表：新增/更新的论文重新嵌入，删除的论文清理向量。返回变更条数（0 表示缓存可继续用）。
-export function syncVectors() {
-  const stale = q(`SELECT p.id, p.title, p.abstract, p.tags, p.one_line, p.updated_at FROM papers p
-    LEFT JOIN paper_vectors v ON v.paper_id = p.id
-    WHERE v.paper_id IS NULL OR v.updated_at IS NOT p.updated_at OR v.dim IS NOT ?`, EMBED_DIM);
-  const orphans = q('SELECT paper_id FROM paper_vectors v WHERE NOT EXISTS (SELECT 1 FROM papers p WHERE p.id = v.paper_id)');
-  if (!stale.length && !orphans.length) return 0;
+// 向量增量同步（R8-P1-01）：写路径由 triggers 把变更论文放入 settings 的 `search.q:<id>` 队列；
+// GET /api/search 只读不写库，改为调用 scheduleVectorSync() 在后台分批嵌入（setImmediate 让出事件循环）。
+// 首次全量回填按 rowid 分批，完成后置 search.ready，之后只处理队列增量。
+let syncTimer = null; let syncPromise = null;
+const queueKey = (id) => 'search.q:' + id;
+// 同步队列/清理旧孤儿（仅在显式 reindex 或后台首批需要时运行全表检查）
+function embedOne(p) {
+  return { id: p.id, updated_at: p.updated_at || '', vec: embed(vectorText(p)) };
+}
+function putVectors(rows, dropIds = []) {
+  if (!rows.length && !dropIds.length) return;
+  const prepared = rows.map(embedOne);
   tx(() => {
-    for (const r of orphans) run('DELETE FROM paper_vectors WHERE paper_id=?', r.paper_id);
-    for (const p of stale) {
+    for (const id of dropIds) {
+      run('DELETE FROM paper_vectors WHERE paper_id=?', id);
+      run('DELETE FROM settings WHERE key=?', queueKey(id));
+    }
+    for (const p of prepared) {
       run('INSERT INTO paper_vectors(paper_id, updated_at, dim, vec) VALUES(?,?,?,?) ON CONFLICT(paper_id) DO UPDATE SET updated_at=excluded.updated_at, dim=excluded.dim, vec=excluded.vec',
-        p.id, p.updated_at || '', EMBED_DIM, JSON.stringify(embed(vectorText(p))));
+        p.id, p.updated_at || '', EMBED_DIM, JSON.stringify(p.vec));
+      run('DELETE FROM settings WHERE key=?', queueKey(p.id));
     }
   });
-  vecCache = null;
-  return stale.length + orphans.length;
+  // 已有内存索引时原地更新，避免每次增量都整表重载
+  if (vecCache) { for (const p of prepared) vecCache.set(p.id, p.vec); for (const id of dropIds) vecCache.delete(id); }
+}
+function processQueueBatch(limit = VEC_BATCH) {
+  const keys = q("SELECT key FROM settings WHERE key GLOB 'search.q:*' ORDER BY key LIMIT ?", limit);
+  if (!keys.length) return { processed: 0, keys: 0 };
+  const ids = keys.map(k => k.key.slice('search.q:'.length));
+  const ph = ids.map(() => '?').join(',');
+  const rows = q(`SELECT id, title, abstract, tags, one_line, updated_at FROM papers WHERE id IN (${ph})`, ...ids);
+  const found = new Set(rows.map(r => r.id));
+  const drop = ids.filter(id => !found.has(id));
+  putVectors(rows, drop);
+  return { processed: rows.length + drop.length, keys: keys.length };
+}
+function pendingQueueCount() { return q1("SELECT COUNT(*) c FROM settings WHERE key GLOB 'search.q:*'").c; }
+export { pendingQueueCount };
+function backfillAllSync() {
+  let changed = 0, last = 0;
+  for (;;) {
+    const rows = q('SELECT rowid rid, id, title, abstract, tags, one_line, updated_at FROM papers WHERE rowid > ? ORDER BY rowid LIMIT ?', last, VEC_BATCH);
+    if (!rows.length) break;
+    last = rows[rows.length - 1].rid;
+    const need = [];
+    const existing = new Map(q(`SELECT paper_id, updated_at, dim FROM paper_vectors WHERE paper_id IN (${rows.map(() => '?').join(',')})`, ...rows.map(r => r.id)).map(r => [r.paper_id, r]));
+    for (const p of rows) { const v = existing.get(p.id); if (!v || v.updated_at !== (p.updated_at || '') || v.dim !== EMBED_DIM) need.push(p); }
+    if (need.length) { tx(() => { for (const p of need) run('INSERT INTO paper_vectors(paper_id, updated_at, dim, vec) VALUES(?,?,?,?) ON CONFLICT(paper_id) DO UPDATE SET updated_at=excluded.updated_at, dim=excluded.dim, vec=excluded.vec', p.id, p.updated_at || '', EMBED_DIM, JSON.stringify(embed(vectorText(p)))); }); changed += need.length; }
+  }
+  // 清理已删论文的孤儿向量
+  const orphans = q('SELECT paper_id FROM paper_vectors v WHERE NOT EXISTS (SELECT 1 FROM papers p WHERE p.id=v.paper_id)');
+  if (orphans.length) { tx(() => { for (const r of orphans) run('DELETE FROM paper_vectors WHERE paper_id=?', r.paper_id); }); changed += orphans.length; }
+  return changed;
+}
+async function backfillAllAsync() {
+  let changed = 0, last = 0;
+  for (;;) {
+    const rows = q('SELECT rowid rid, id, title, abstract, tags, one_line, updated_at FROM papers WHERE rowid > ? ORDER BY rowid LIMIT ?', last, VEC_BATCH);
+    if (!rows.length) break;
+    last = rows[rows.length - 1].rid;
+    const existing = new Map(q(`SELECT paper_id, updated_at, dim FROM paper_vectors WHERE paper_id IN (${rows.map(() => '?').join(',')})`, ...rows.map(r => r.id)).map(r => [r.paper_id, r]));
+    const need = rows.filter(p => { const v = existing.get(p.id); return !v || v.updated_at !== (p.updated_at || '') || v.dim !== EMBED_DIM; });
+    if (need.length) {
+      tx(() => { for (const p of need) run('INSERT INTO paper_vectors(paper_id, updated_at, dim, vec) VALUES(?,?,?,?) ON CONFLICT(paper_id) DO UPDATE SET updated_at=excluded.updated_at, dim=excluded.dim, vec=excluded.vec', p.id, p.updated_at || '', EMBED_DIM, JSON.stringify(embed(vectorText(p)))); });
+      changed += need.length;
+    }
+    await new Promise(r => setImmediate(r));
+  }
+  const orphans = q('SELECT paper_id FROM paper_vectors v WHERE NOT EXISTS (SELECT 1 FROM papers p WHERE p.id=v.paper_id)');
+  if (orphans.length) { tx(() => { for (const r of orphans) run('DELETE FROM paper_vectors WHERE paper_id=?', r.paper_id); }); changed += orphans.length; }
+  return changed;
+}
+// 同步全量同步（仅显式 reindex/旧调用方）：先补首次全量，再清空变更队列
+export function syncVectors() {
+  let changed = 0;
+  if (getSetting('search.ready', null) !== '1') { changed += backfillAllSync(); setSetting('search.ready', '1'); }
+  for (;;) { const r = processQueueBatch(VEC_BATCH * 4); if (!r.keys) break; changed += r.processed; }
+  const orphans = q('SELECT paper_id FROM paper_vectors v WHERE NOT EXISTS (SELECT 1 FROM papers p WHERE p.id=v.paper_id)');
+  if (orphans.length) { tx(() => { for (const r of orphans) run('DELETE FROM paper_vectors WHERE paper_id=?', r.paper_id); }); changed += orphans.length; }
+  if (changed) vecCache = null;
+  return changed;
+}
+// 异步增量（后台/显式 reindex await 使用）：首批完成一次全量补漏，之后只消费队列；不再每次搜索扫全表。
+export async function syncVectorsAsync({ forceFull = false } = {}) {
+  if (syncPromise) return syncPromise;
+  const p = (async () => {
+    let changed = 0;
+    if (forceFull || getSetting('search.ready', null) !== '1') {
+      changed += await backfillAllAsync();
+      setSetting('search.ready', '1');
+    }
+    for (;;) {
+      const r = processQueueBatch(VEC_BATCH);
+      if (!r.keys) break;
+      changed += r.processed;
+      await new Promise(r => setImmediate(r));
+    }
+    if (changed) vecCache = null;
+    return changed;
+  })().catch(e => { console.error('[search] vector sync', e.message); return 0; }).finally(() => { if (syncPromise === p) syncPromise = null; });
+  syncPromise = p;
+  return p;
+}
+// GET 检索只触发后台调度，不等待也不写库；真实服务启动时也会调用一次完成存量回填
+export function scheduleVectorSync(delay = 20) {
+  if (syncTimer || syncPromise) return;
+  syncTimer = setTimeout(() => {
+    syncTimer = null;
+    syncVectorsAsync().catch(e => console.error('[search] vector sync', e.message));
+  }, delay);
+  syncTimer.unref?.();
 }
 
 function loadIndex() {
@@ -129,7 +226,7 @@ export function hybridSearch(query, { limit = 10, mode = 'hybrid', collection, .
   const lim = Math.max(1, Math.min(50, +limit || 10));
   const m = ['hybrid', 'fts', 'vector'].includes(mode) ? mode : 'hybrid';
   if (!qstr) return { query: '', mode: m, total: 0, items: [] };
-  syncVectors();
+  scheduleVectorSync();
   const lex = m === 'vector' ? [] : ftsCandidates(qstr);
   const vec = m === 'fts' ? [] : vectorCandidates(qstr);
   const lexRank = new Map(lex.map((id, i) => [id, i]));
@@ -147,6 +244,7 @@ export function hybridSearch(query, { limit = 10, mode = 'hybrid', collection, .
     });
   }
   const K = 60;
+  const qv = embed(qstr); const idxNow = loadIndex();
   const scored = rows.map(r => {
     const lr = lexRank.has(r.id) ? lexRank.get(r.id) : null;
     const vr = vecRank.has(r.id) ? vecRank.get(r.id) : null;
@@ -156,7 +254,7 @@ export function hybridSearch(query, { limit = 10, mode = 'hybrid', collection, .
   const items = scored.map(({ r, rrf, lr, vr }) => {
     const row = { ...r, one_line: r.one_line || null };
     let tags = []; try { tags = JSON.parse(r.tags || '[]'); } catch {}
-    const hit = rowToHit(row, qstr, { scores: { rrf: +rrf.toFixed(4), fts: lr != null ? +lexRank.get(r.id) : null, vector: vr != null ? +cosine(embed(qstr), loadIndex().get(r.id) || []).toFixed(4) : null } });
+    const hit = rowToHit(row, qstr, { scores: { rrf: +rrf.toFixed(4), fts: lr != null ? +lexRank.get(r.id) : null, vector: vr != null ? +cosine(qv, idxNow.get(r.id) || []).toFixed(4) : null } });
     hit.tags = Array.isArray(tags) ? tags.slice(0, 8) : [];
     return hit;
   });

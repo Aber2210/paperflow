@@ -1,5 +1,5 @@
 // PaperFlow 前端入口：应用外壳（侧栏 + 路由 + 全局状态）
-import React, { useEffect, useState, Component, lazy, Suspense } from 'react';
+import React, { useEffect, useState, Component, useCallback, useMemo, lazy, Suspense } from 'react';
 import { createRoot } from 'react-dom/client';
 import '@xyflow/react/dist/style.css';
 import './styles.css';
@@ -28,16 +28,25 @@ class Boundary extends Component {
 // 主定位是「可视化流水线式论文解读与管理」，AI 学术追踪是喂进流水线的一路论文来源，排在后面。
 const NAV = [['', '📊', '仪表盘'], ['library', '📚', '论文库'], ['search', '🔎', '检索问答'], ['pipeline', '🧭', '流水线'], ['tracker', '📡', 'AI 学术追踪'], ['graph', '🕸️', '关系图谱'], ['exports', '📦', '导出中心'], ['settings', '⚙️', '设置']];
 
+const EMPTY_BOOT = { router: {}, collections: [], skills: [], prompts: [], settings: {}, labs: [], tracker: {}, activeRuns: [] };
+
 function Shell() {
   const route = useRoute(); const [toast, toasts] = useToast();
   const boot = usePoll('/api/bootstrap', 8000);
   // 导入对话框挂在外壳层：切到其它菜单再回来不会丢会话（已填链接 / 导入结果 / 进行中的请求）
   const [importOpen, setImportOpen] = useState(false); const [importTick, setImportTick] = useState(0);
-  useEffect(() => { if (route.parts[0] === 'library' && !route.parts[1] && route.query.get('import') === '1') setImportOpen(true); }, [route.path]);
-  useEffect(() => { document.title = 'PaperFlow · ' + (NAV.find(n => n[0] === (route.parts[0] || ''))?.[2] || ''); }, [route.parts[0]]);
-  const b = boot.data || { router: {}, collections: [], skills: [], prompts: [], settings: {}, labs: [], tracker: {}, activeRuns: [] };
-  const ctx = { boot: b, bootLoading: boot.loading, refreshBoot: boot.refresh, toast, nav, route, importOpen, openImport: () => setImportOpen(true), closeImport: () => setImportOpen(false), importTick };
-  const page = (() => {
+  const routeKey = route.path + '?' + route.query.toString();
+  const first = route.parts[0]; const importParam = route.query.get('import'); const sec = route.parts[1];
+  useEffect(() => { if (first === 'library' && !sec && importParam === '1') setImportOpen(true); }, [first, sec, importParam]);
+  useEffect(() => { document.title = 'PaperFlow · ' + (NAV.find(n => n[0] === (first || ''))?.[2] || ''); }, [first]);
+  const b = boot.data || EMPTY_BOOT;
+  const refreshBoot = boot.refresh;
+  const openImport = useCallback(() => setImportOpen(true), []);
+  const closeImport = useCallback(() => setImportOpen(false), []);
+  const importDone = useCallback(() => { setImportTick(t => t + 1); refreshBoot(); }, [refreshBoot]);
+  // ctx 与 page 记忆化：bootstrap 轮询/无关状态更新时保持引用稳定，避免全站页面重渲染
+  const ctx = useMemo(() => ({ boot: b, bootLoading: boot.loading, refreshBoot, toast, nav, route, importOpen, openImport, closeImport, importTick }), [b, boot.loading, refreshBoot, toast, routeKey, importOpen, closeImport, importTick]); // eslint-disable-line react-hooks/exhaustive-deps
+  const page = useMemo(() => {
     const [a, id] = route.parts;
     if (!a) return <Dashboard />;
     if (a === 'library') return id ? <Paper id={id} /> : <Library />;
@@ -50,7 +59,7 @@ function Shell() {
     if (a === 'exports') return <Exports />;
     if (a === 'settings') return <Settings tab={route.query.get('tab')} />;
     return <div className="empty">页面不存在</div>;
-  })();
+  }, [routeKey]); // eslint-disable-line react-hooks/exhaustive-deps
   const waiting = b.router?.pendingAgent || 0; const active = b.activeCount ?? b.activeRuns?.length ?? 0;
   const model = b.router?.mode === 'model';
   const manualModel = b.router?.manualRoute === 'model';
@@ -64,7 +73,7 @@ function Shell() {
             <span className="nav-ic">{i}</span><span>{l}</span>{k === 'pipeline' && waiting > 0 && <span className="nav-badge agent">{waiting}</span>}{k === 'pipeline' && active > 0 && <span className="nav-badge run">{active}</span>}
           </button>)}
           {b.activeRuns?.length > 0 && <div className="side-runs">{b.activeRuns.slice(0, 4).map(r => <button key={r.id} className="side-run" onClick={() => nav('/run/' + r.id)}><span className="dot run" /><span className="side-run-t">{r.paper?.title}</span><span className="side-run-p">{Math.round(r.progress * 100)}%</span></button>)}</div>}
-          <button className={'nav-i' + (importOpen ? ' active' : '')} onClick={() => setImportOpen(true)} title="导入论文（arXiv / DOI 链接，或上传 PDF / TeX）"><span className="nav-ic">＋</span><span>导入论文</span></button>
+          <button className={'nav-i' + (importOpen ? ' active' : '')} onClick={openImport} title="导入论文（arXiv / DOI 链接，或上传 PDF / TeX）"><span className="nav-ic">＋</span><span>导入论文</span></button>
         </nav>
         <div className="side-f">
           <Chip status={!boot.data ? 'idle' : model ? 'running' : 'waiting_agent'} label={!boot.data ? '读取状态…' : model ? 'Provider 模式' : 'Agent 模式'} />
@@ -73,7 +82,7 @@ function Shell() {
       </aside>
       <main className="main">{page}</main>
     </div>
-    <ImportModal open={importOpen} onClose={() => setImportOpen(false)} onDone={() => { setImportTick(t => t + 1); boot.refresh(); }} />
+    <ImportModal open={importOpen} onClose={closeImport} onDone={importDone} />
     {toasts}
   </AppCtx.Provider>;
 }

@@ -1,5 +1,5 @@
 // 通用 UI 组件 + Markdown 渲染 + 轻量 SVG 图表（零图表依赖，主题变量驱动）
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { Marked } from 'marked';
 import { STATUS, TIERS, fmt } from './api.js';
 
@@ -31,11 +31,11 @@ export function mdToHtml(src) {
   // 页码证据（p.12 / p. 3–4 / （p.7））→ 可点击，交由上层事件委托跳转 PDF
   return html.replace(/(?:（|\()p\.?\s*(\d{1,3})(?:\s*[-–,，]\s*(\d{1,3}))?(?:\)|）)/g, (m, a, b) => `<a class="pg" data-page="${a}" data-end="${b || ''}">${m}</a>`);
 }
-export function Markdown({ src, className, onPage }) {
+export const Markdown = React.memo(function Markdown({ src, className, onPage }) {
   const html = useMemo(() => mdToHtml(src), [src]);
   const onClick = (e) => { const a = e.target.closest('a.pg'); if (a) { e.preventDefault(); onPage?.(+a.dataset.page, a.dataset.end ? +a.dataset.end : undefined); } const l = e.target.closest('a[href]'); if (l && !l.classList.contains('pg')) { l.target = '_blank'; l.rel = 'noreferrer'; } };
   return <div className={cx('md', className)} onClick={onClick} dangerouslySetInnerHTML={{ __html: html }} />;
-}
+});
 
 export const Card = ({ title, extra, children, className, pad = true }) => (
   <section className={cx('card', className)}>
@@ -96,8 +96,8 @@ export function Modal({ open, onClose, title, children, width = 640, footer }) {
 }
 export function useToast() {
   const [list, setList] = useState([]);
-  const toast = (msg, tone = 'ok') => { const id = Date.now() + Math.random(); setList(l => [...l, { id, msg, tone }]); setTimeout(() => setList(l => l.filter(x => x.id !== id)), 4200); };
-  const view = <div className="toasts">{list.map(t => <div key={t.id} className={cx('toast', t.tone)}>{t.msg}</div>)}</div>;
+  const toast = useCallback((msg, tone = 'ok') => { const id = Date.now() + Math.random(); setList(l => [...l, { id, msg, tone }]); setTimeout(() => setList(l => l.filter(x => x.id !== id)), 4200); }, []);
+  const view = useMemo(() => <div className="toasts">{list.map(t => <div key={t.id} className={cx('toast', t.tone)}>{t.msg}</div>)}</div>, [list]);
   return [toast, view];
 }
 

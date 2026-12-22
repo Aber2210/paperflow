@@ -1,6 +1,6 @@
 // 流水线总览：把「论文 → 18 节点 DAG → 解读产出」这条主线摊开，AI 进展追踪只是喂进来的论文来源之一。
 // 两条队列 lane：直连（手动导入）与普通（追踪器/事件材料等）；每条运行实际走 model 或 agent 通道，运行中可手动切换。
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { usePoll, post, fmt, ORIGINS } from '../api.js';
 import { nav, useApp } from '../app.jsx';
 import { Card, Chip, Btn, Select, Empty, Spin, Prog } from '../ui.jsx';
@@ -17,31 +17,36 @@ const loadOpen = () => {
   return d;
 };
 
-function RunGroup({ k, label, list, total, open, onToggle, act }) {
+const RunRow = React.memo(function RunRow({ r, act }) {
+  const o = ORIGINS[r.paper?.origin || 'manual'] || ORIGINS.manual;
+  return <tr>
+    <td><span className="paper-t" onClick={() => nav('/run/' + r.id)}>{r.paper?.title || r.paper_id}</span><div className="muted small mono">{r.id}{r.forced ? ` · 强制 ${r.forced}` : ''}</div></td>
+    <td><Chip status={o.tone} label={o.short} /></td>
+    <td><Chip status={r.mode === 'agent' ? 'agent' : 'ok'} label={r.mode === 'agent' ? 'Agent' : '模型'} /></td>
+    <td><MiniFlow nodes={r.nodes} active={r.current} /></td>
+    <td style={{ minWidth: 120 }}><Prog value={r.progress} tone={r.status === 'failed' ? 'err' : 'ok'} /><span className="small muted">{Math.round(r.progress * 100)}% · {r.current || '—'}</span></td>
+    <td className="small muted">{fmt.k(r.stats?.in)}→{fmt.k(r.stats?.out)}</td>
+    <td className="small muted">{fmt.ago(r.created_at)}</td>
+    <td className="nowrap"><Btn sm onClick={() => nav('/run/' + r.id)}>画布</Btn>{ACTIVE.includes(r.status) && <>{r.mode === 'agent'
+      ? <Btn sm className="mt" onClick={() => act(() => post(`/api/runs/${r.id}/route`, { route: 'model' }), '已切换为模型通道')}>切模型</Btn>
+      : <Btn sm className="mt" onClick={() => act(() => post(`/api/runs/${r.id}/route`, { route: 'agent' }), '已切换为 Agent 通道')}>切 Agent</Btn>}<Btn sm ghost className="mt" onClick={() => act(() => post(`/api/runs/${r.id}/cancel`), '已请求取消')}>取消</Btn></>}{['failed', 'cancelled', 'waiting_agent'].includes(r.status) && <Btn sm primary className="mt" onClick={() => act(() => post(`/api/runs/${r.id}/retry`), '已重新排队')}>重试</Btn>}</td>
+  </tr>;
+});
+
+const RunGroup = React.memo(function RunGroup({ k, label, list, total, open, onToggle, act }) {
   return <div className="fold">
-    <button type="button" className="fold-h" aria-expanded={open} onClick={onToggle}>
+    <button type="button" className="fold-h" aria-expanded={open} onClick={() => onToggle(k)}>
       <i className="fold-c">{open ? '▾' : '▸'}</i>
       <span className="fold-t">{label}（本页 {list.length}{total != null ? ` / 全库 ${total}` : ''}）</span>
       <span className="fold-s">{open ? '收起' : '展开查看'}</span>
     </button>
     {open && <div className="fold-b"><Card pad={false}>
       <div className="tbl-wrap"><table className="tbl"><thead><tr><th>论文</th><th>来源</th><th>通道</th><th style={{ minWidth: 260 }}>节点流程</th><th>进度</th><th>用量</th><th>创建</th><th>操作</th></tr></thead><tbody>
-        {list.map(r => { const o = ORIGINS[r.paper?.origin || 'manual'] || ORIGINS.manual; return <tr key={r.id}>
-          <td><span className="paper-t" onClick={() => nav('/run/' + r.id)}>{r.paper?.title || r.paper_id}</span><div className="muted small mono">{r.id}{r.forced ? ` · 强制 ${r.forced}` : ''}</div></td>
-          <td><Chip status={o.tone} label={o.short} /></td>
-          <td><Chip status={r.mode === 'agent' ? 'agent' : 'ok'} label={r.mode === 'agent' ? 'Agent' : '模型'} /></td>
-          <td><MiniFlow nodes={r.nodes} active={r.current} /></td>
-          <td style={{ minWidth: 120 }}><Prog value={r.progress} tone={r.status === 'failed' ? 'err' : 'ok'} /><span className="small muted">{Math.round(r.progress * 100)}% · {r.current || '—'}</span></td>
-          <td className="small muted">{fmt.k(r.stats?.in)}→{fmt.k(r.stats?.out)}</td>
-          <td className="small muted">{fmt.ago(r.created_at)}</td>
-          <td className="nowrap"><Btn sm onClick={() => nav('/run/' + r.id)}>画布</Btn>{ACTIVE.includes(r.status) && <>{r.mode === 'agent'
-            ? <Btn sm className="mt" onClick={() => act(() => post(`/api/runs/${r.id}/route`, { route: 'model' }), '已切换为模型通道')}>切模型</Btn>
-            : <Btn sm className="mt" onClick={() => act(() => post(`/api/runs/${r.id}/route`, { route: 'agent' }), '已切换为 Agent 通道')}>切 Agent</Btn>}<Btn sm ghost className="mt" onClick={() => act(() => post(`/api/runs/${r.id}/cancel`), '已请求取消')}>取消</Btn></>}{['failed', 'cancelled', 'waiting_agent'].includes(r.status) && <Btn sm primary className="mt" onClick={() => act(() => post(`/api/runs/${r.id}/retry`), '已重新排队')}>重试</Btn>}</td>
-        </tr>; })}
+        {list.map(r => <RunRow key={r.id} r={r} act={act} />)}
       </tbody></table></div>
     </Card></div>}
   </div>;
-}
+});
 
 export default function Pipeline() {
   const { toast, refreshBoot } = useApp();
@@ -50,12 +55,13 @@ export default function Pipeline() {
   const [f, setF] = useState({ status: '', lane: '', origin: '' });
   const [openMap, setOpenMap] = useState(loadOpen);
   useEffect(() => { try { localStorage.setItem(OPEN_KEY, JSON.stringify(openMap)); } catch {} }, [openMap]);
-  const toggle = (k) => setOpenMap(m => ({ ...m, [k]: !m[k] }));
-  const runs = d.data?.items || [];
+  const toggle = useCallback((k) => setOpenMap(m => ({ ...m, [k]: !m[k] })), []);
+  const runs = useMemo(() => d.data?.items || [], [d.data]);
   // 统计卡与分组标题以全库 totals 为准（本页仅最近 200 条；避免 40 条新运行把 40 条已完成挤出窗口后被误读为「已完成从 199 掉到 159」）
   const totals = d.data?.totals || {}; const lane = d.data?.activeByLane || {};
   const stat = { direct: lane.direct || 0, normal: lane.normal || 0, queued: totals.queued || 0, waiting: totals.waiting_agent || 0, running: totals.running || 0, done: totals.done || 0, failed: totals.failed || 0 };
-  const act = async (fn, ok) => { try { await fn(); d.refresh(); refreshBoot(); toast(ok); } catch (e) { toast(e.message, 'err'); } };
+  const refreshRuns = d.refresh;
+  const act = useCallback(async (fn, ok) => { try { await fn(); refreshRuns(); refreshBoot(); toast(ok); } catch (e) { toast(e.message, 'err'); } }, [refreshRuns, refreshBoot, toast]);
 
   const shown = useMemo(() => runs.filter(r =>
     (!f.status || r.status === f.status) &&
@@ -90,7 +96,7 @@ export default function Pipeline() {
     </div>
 
     {d.loading && !d.data ? <div className="mt"><Spin>加载中…</Spin></div> : !shown.length ? <div className="mt"><Empty icon="🧭">没有符合条件的运行</Empty></div> :
-      GROUPS.map(([k, label]) => { const list = byStatus[k] || []; if (!list.length && !(totals[k] > 0)) return null; return <RunGroup key={k} k={k} label={label} list={list} total={totals[k] ?? 0} open={!!openMap[k]} onToggle={() => toggle(k)} act={act} />; })
+      GROUPS.map(([k, label]) => { const list = byStatus[k] || []; if (!list.length && !(totals[k] > 0)) return null; return <RunGroup key={k} k={k} label={label} list={list} total={totals[k] ?? 0} open={!!openMap[k]} onToggle={toggle} act={act} />; })
     }
   </>;
 }

@@ -1,5 +1,5 @@
 // 全局应用上下文（独立文件，避免页面与入口循环依赖）
-import { createContext, useContext, useEffect, useState } from 'react';
+import { createContext, useContext, useEffect, useMemo, useState } from 'react';
 export const AppCtx = createContext(null);
 export const useApp = () => useContext(AppCtx);
 export const nav = (p) => { location.hash = '#' + p; };
@@ -16,6 +16,9 @@ export function useRoute() {
     const f = () => setH(cur => { if (location.hash !== cur) prevHash = cur; return location.hash; });
     window.addEventListener('hashchange', f); return () => window.removeEventListener('hashchange', f);
   }, []);
-  const raw = (h || '#/').slice(1); const [path, q] = raw.split('?'); const parts = path.split('/').filter(Boolean);
-  return { path, parts, query: new URLSearchParams(q || ''), base: '/' + (parts[0] || '') };
+  // 仅 hash 变化时重算路由对象（parts/query 引用稳定，供 useMemo 依赖）
+  return useMemo(() => {
+    const raw = (h || '#/').slice(1); const [path, q] = raw.split('?'); const parts = path.split('/').filter(Boolean);
+    return { path, parts, query: new URLSearchParams(q || ''), base: '/' + (parts[0] || '') };
+  }, [h]);
 }

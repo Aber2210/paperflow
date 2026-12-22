@@ -45,6 +45,13 @@ export function sendFile(res, filePath, name, mime) {
   res.on('close', () => rs.destroy());
   rs.pipe(res);
 }
+// 直接从内存返回导出内容（R8-P2-10）：单篇导出不再落 data/backups 留下永久临时文件，也避免同名并发覆盖。
+export function sendBuffer(res, buf, mime, name, inline = false) {
+  const headers = { 'Content-Type': mime || 'application/octet-stream', 'Content-Length': buf.length };
+  if (!inline && name) headers['Content-Disposition'] = `attachment; filename*=UTF-8''${encodeURIComponent(name)}`;
+  res.writeHead(200, headers);
+  res.end(buf);
+}
 
 // 极简 multipart 解析：返回 { fields, files:[{name,filename,data}] }
 export function parseMultipart(buf, boundary) {

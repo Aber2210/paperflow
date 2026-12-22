@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { Marked } from 'marked';
-import { ROOT, TMP_DIR, q, getSetting, setSetting } from './db.mjs';
+import { ROOT, TMP_DIR, q, q1, getSetting, setSetting } from './db.mjs';
 
 export const MATH_URL = '/math-universe/main.html';
 export const mathDir = () => {
@@ -208,7 +208,17 @@ export function injectIntoMainHtml(html, prog) {
 }
 
 // 单篇材料静态页（与历史 export-ai-progress 输出同结构）
+// 渲染结果按输入哈希缓存（39 页里多数单次同步不变；markdown parse 24 篇曾占 ~160ms）
+const materialCache = new Map();
 export function materialPageHtml(p, brief, evNames) {
+  const cacheKey = crypto.createHash('sha256').update(JSON.stringify([p.id, p.title, p.title_zh, p.year, p.venue, p.arxiv_id, p.doi, p.url, p.status, p.lab, p.authors, p.abstract, p.reading, brief, evNames])).digest('hex');
+  if (materialCache.has(cacheKey)) return materialCache.get(cacheKey);
+  const html = materialPageHtmlBuild(p, brief, evNames);
+  if (materialCache.size >= 300) materialCache.delete(materialCache.keys().next().value);
+  materialCache.set(cacheKey, html);
+  return html;
+}
+function materialPageHtmlBuild(p, brief, evNames) {
   const reading = J(p.reading, null);
   let readingHtml = '';
   if (reading?.markdown) { try { readingHtml = mdSafe.parse(String(reading.markdown)); } catch { readingHtml = `<pre>${esc(reading.markdown)}</pre>`; } }
@@ -288,12 +298,56 @@ export function mathStatus() {
   };
 }
 
+// 展示数据签名（R8-P1-05）：无变化时跳过 build/render/写入与 lastSync 落盘。
+// 覆盖：visible events 聚合、被关联论文/briefs 更新时间与计数、overrides 文件、(main.html/materials 目录状态)。
+function fileStamp(f) { try { const s = fs.statSync(f); return `${s.mtimeMs}:${s.size}`; } catch { return '-'; } }
+function dirStamp(dir) {
+  try { return fs.readdirSync(dir).filter(f => f.endsWith('.html')).sort().map(f => f + ':' + fileStamp(path.join(dir, f))).join('|'); } catch { return '-'; }
+}
+function mathSignature(D) {
+  const ev = q1(`SELECT COUNT(*) c, COALESCE(MAX(updated_at),'') mu,
+    COALESCE(SUM(LENGTH(COALESCE(problem,''))+LENGTH(COALESCE(lead,''))+LENGTH(COALESCE(ai,''))+LENGTH(COALESCE(status,''))+LENGTH(COALESCE(gap,''))+LENGTH(COALESCE(verification,''))+LENGTH(COALESCE(channel,''))+LENGTH(COALESCE(date,''))+LENGTH(COALESCE(sources,''))+LENGTH(COALESCE(milestones,''))+LENGTH(COALESCE(paper_ids,''))),0) ls
+    FROM tracker_events WHERE stage='verified'`);
+  const br = q1('SELECT COUNT(*) c, COALESCE(MAX(updated_at),\'\') mu FROM briefs');
+  let p = { c: 0, mu: '', ls: 0 };
+  try { p = q1(`SELECT COUNT(*) c, COALESCE(MAX(p.updated_at),'') mu,
+      COALESCE(SUM(LENGTH(COALESCE(p.title,''))+LENGTH(COALESCE(p.title_zh,''))+LENGTH(COALESCE(p.authors,''))+LENGTH(COALESCE(p.venue,''))+LENGTH(COALESCE(p.status,''))+LENGTH(COALESCE(p.reading,''))+LENGTH(COALESCE(p.abstract,''))+COALESCE(p.year,0)),0) ls
+      FROM papers p WHERE p.id IN (SELECT DISTINCT value FROM tracker_events, json_each(tracker_events.paper_ids) WHERE stage='verified' AND paper_ids IS NOT NULL AND json_valid(paper_ids))`); } catch { p = { c: -1, mu: String(Date.now()), ls: 0 }; }
+  const ovr = [OVERRIDES_FILE, LEGACY_OVERRIDES_FILE].map(f => f + '=' + fileStamp(path.join(D, f))).join(',');
+  return crypto.createHash('sha256').update(JSON.stringify({
+    ev, br, p, ovr,
+    main: fileStamp(path.join(D, 'main.html')),
+    mats: dirStamp(path.join(D, 'materials')),
+    legacy: fs.existsSync(path.join(D, 'ai-progress.json')),
+  })).digest('hex').slice(0, 24);
+}
+// 数据变化后去抖触发（替代每分钟 tick 无条件同步）
+let _mathTimer = null;
+export function scheduleMathSync(ms = 2500) {
+  if (_mathTimer) return;
+  _mathTimer = setTimeout(() => {
+    _mathTimer = null;
+    try { syncMathUniverse({ manual: false }); } catch (e) { console.error('[mathuniverse] scheduled sync', e.message); }
+  }, ms);
+  _mathTimer.unref?.();
+}
+
 // 单源同步：force=true 强制重写 main.html 与全部材料页并清理残留；manual=true 时忽略 autoSync 开关（手动触发）
 export function syncMathUniverse({ force = false, manual = false, dir } = {}) {
   if (!manual && !force && getSetting('mathuniverse.autoSync', true) === false) return { skipped: 'auto-sync-off' };
   const D = dir || mathDir();
   const mainFile = path.join(D, 'main.html');
   if (!fs.existsSync(mainFile)) return { skipped: 'no-main', dir: D };
+  if (!force) {
+    const sigNow = mathSignature(D);
+    if (getSetting('mathuniverse.sig', null) === sigNow) {
+      const last = getSetting('mathuniverse.lastSync', null) || {};
+      return {
+        ok: true, skipped: 'unchanged', synced: false, at: new Date().toISOString(), dir: D, url: MATH_URL, force: false,
+        changed: false, pages: 0, pruned: 0, removedJson: false, backup: null, counts: last.counts, hash: last.hash,
+      };
+    }
+  }
   const prog = buildAiProgress({ dir: D });
   const before = fs.readFileSync(mainFile, 'utf8');
   const inj = injectIntoMainHtml(before, prog.payload);
@@ -321,10 +375,11 @@ export function syncMathUniverse({ force = false, manual = false, dir } = {}) {
   const legacyJson = path.join(D, 'ai-progress.json');
   if (fs.existsSync(legacyJson)) { try { fs.unlinkSync(legacyJson); removedJson = true; } catch {} }
   const summary = {
-    ok: true, at: new Date().toISOString(), dir: D, url: MATH_URL, force: !!force,
+    ok: true, synced: true, at: new Date().toISOString(), dir: D, url: MATH_URL, force: !!force,
     changed: mainChanged, pages, pruned, removedJson, backup, counts: prog.payload.meta.counts, hash: inj.hash,
   };
   setSetting('mathuniverse.lastSync', summary);
+  setSetting('mathuniverse.sig', mathSignature(D));
   return summary;
 }
 

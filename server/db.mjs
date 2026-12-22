@@ -15,7 +15,7 @@ for (const d of [DATA_DIR, path.join(DATA_DIR, 'pdfs'), path.join(DATA_DIR, 'bac
 fs.writeFileSync(path.join(DATA_DIR, 'pdfs', '.gitkeep'), '');
 
 export const db = new DatabaseSync(path.join(DATA_DIR, 'paperflow.sqlite'));
-db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;');
+db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 15000;');
 // 2026-12-17 卡顿核查：库 1.34GB（docs 694MB / agent_tasks 165MB / papers 160MB / nodes 138MB），
 // 而 SQLite 默认页缓存只有 2MB（cache_size=-2000）且未开 mmap → 每次扫描都走 pread 系统调用，
 // 冷页时单个列表接口 9–15s；开 64MB 页缓存 + 512MB mmap + 内存临时表后，同样的全表回表查询从 ~0.9s 降到 ~0.3s。
@@ -111,9 +111,26 @@ for (const [table, col, def] of [['nodes', 'deps', "TEXT NOT NULL DEFAULT '[]'"]
 }
 // 查重索引：按 DOI / arXiv 号查重是扫描入库的最热路径，没有索引时每条候选都要全表扫描（8000 篇时单次 80–90ms）
 db.exec('CREATE INDEX IF NOT EXISTS idx_papers_doi_nocase ON papers(doi COLLATE NOCASE); CREATE INDEX IF NOT EXISTS idx_papers_arxiv_nocase ON papers(arxiv_id COLLATE NOCASE); CREATE INDEX IF NOT EXISTS idx_tracker_items_paper ON tracker_items(paper_id);');
+// 上传/导入按文件大小定位已有 PDF 时避免逐篇 stat（R8-P2-12）：仅按 id 取 size 的缓存由 import.mjs 维护；
+// WAL 下第二连接（备份/外部探针）写库等待上限由 busy_timeout 保证，不再立即 SQLITE_BUSY。
 // 调用账本按时间窗查询是排障第一入口（见交接文档 §3/§8.8），原先没有 ts 索引，每次都要全表扫。
 // 该表只增不删，随运行量线性增长，索引是必需项而非优化项。
 db.exec('CREATE INDEX IF NOT EXISTS idx_llm_calls_ts ON llm_calls(ts);');
+db.exec('CREATE INDEX IF NOT EXISTS idx_llm_calls_run ON llm_calls(run_id);');
+// 检索向量重建队列（R8-P1-01）：论文文本变化时把 paper id 放进 settings 的 `search.q:<id>` 键
+// （settings 已存在，不新增业务表，保持备份 22 表口径）；检索 GET 只读、后台分批嵌入。
+for (const trigger of [
+  `CREATE TRIGGER IF NOT EXISTS papers_search_queue_ai AFTER INSERT ON papers BEGIN
+     INSERT OR REPLACE INTO settings(key,value) VALUES('search.q:' || NEW.id, COALESCE(NEW.updated_at,''));
+   END`,
+  `CREATE TRIGGER IF NOT EXISTS papers_search_queue_au AFTER UPDATE OF title, abstract, tags, one_line ON papers BEGIN
+     INSERT OR REPLACE INTO settings(key,value) VALUES('search.q:' || NEW.id, COALESCE(NEW.updated_at,''));
+   END`,
+  `CREATE TRIGGER IF NOT EXISTS papers_search_queue_ad AFTER DELETE ON papers BEGIN
+     DELETE FROM settings WHERE key='search.q:' || OLD.id;
+     DELETE FROM paper_vectors WHERE paper_id=OLD.id;
+   END`,
+]) db.exec(trigger);
 // ---- 2026-12-15：仪表盘卡顿的根因是「缺索引的大表聚合」，不是 json_extract ----
 // agent_tasks 只有 ~2 千行却占 160MB（instruction/context/result 存在同一行，单行最大 19.6 万字符），
 // 而 /api/health 每次都 COUNT(*) WHERE status='pending' —— 无索引即全表扫 160MB（实测 572~753ms）。

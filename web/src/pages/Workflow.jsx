@@ -1,5 +1,5 @@
 // 运行详情：React Flow 工作流画布（3 阶段 × 18 节点）+ SSE 实时 + 节点账本/产出 + Agent 接管面板 + 事件日志
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { ReactFlow, Background, Controls, MiniMap, Handle, Position, MarkerType } from '@xyflow/react';
 import { usePoll, useSSE, get, post, fmt, dl, copy, downloadText, TIERS } from '../api.js';
 import { nav, navBack, useApp } from '../app.jsx';
@@ -7,7 +7,7 @@ import { Card, Chip, TierChip, Btn, Prog, Markdown, Tabs, Empty, Err, KV } from 
 
 const ACTIVE = ['queued', 'running', 'waiting_agent'];
 
-function WfNode({ data, selected }) {
+const WfNode = React.memo(function WfNode({ data, selected }) {
   const n = data.n; const active = ['running', 'waiting_agent'].includes(n.status);
   const cls = ['wf-node', selected && 'sel', n.status].filter(Boolean).join(' ');
   const prog = n.progress && typeof n.progress.total === 'number' ? n.progress.done / n.progress.total : null;
@@ -21,7 +21,7 @@ function WfNode({ data, selected }) {
     {n.error && <div className="small" style={{ color: 'var(--err)' }}>⚠ {n.error.slice(0, 60)}</div>}
     <Handle type="source" position={Position.Right} style={{ opacity: 0 }} />
   </div>;
-}
+});
 const nodeTypes = { wf: WfNode };
 
 function buildGraph(nodes) {
@@ -44,17 +44,37 @@ export default function Workflow({ id }) {
   const run = usePoll('/api/runs/' + id, 4000);
   const [sel, setSel] = useState(null); const [logs, setLogs] = useState([]); const [stream, setStream] = useState(''); const [tab, setTab] = useState('log');
   const r = run.data;
-  // SSE：节点/运行事件 → 立即刷新；delta → 流式输出；log → 追加
+  // 刷新节流（250ms 合并一次）：节点/运行事件风暴时不再每个事件都重拉运行详情
+  const lastRefreshRef = useRef(0); const refreshTimerRef = useRef(0);
+  const refreshSoon = () => {
+    const wait = Math.max(0, 250 - (Date.now() - lastRefreshRef.current));
+    if (wait === 0) { lastRefreshRef.current = Date.now(); run.refresh(); }
+    else if (!refreshTimerRef.current) refreshTimerRef.current = setTimeout(() => { refreshTimerRef.current = 0; lastRefreshRef.current = Date.now(); run.refresh(); }, wait);
+  };
+  // 流式 delta 缓冲 80ms 批量写入，避免每个 token 片段触发整页（含 React Flow 画布）重渲染
+  const streamBufRef = useRef(''); const streamTimerRef = useRef(0);
+  const flushStream = () => {
+    streamTimerRef.current = 0;
+    if (!streamBufRef.current) return;
+    const add = streamBufRef.current; streamBufRef.current = '';
+    setStream(s => (s + add).slice(-4000));
+  };
+  // SSE：节点/运行事件 → 节流刷新；delta → 流式输出；log → 追加
   const hs = {
-    node: () => run.refresh(), run: () => { run.refresh(); refreshBoot(); }, error: () => run.refresh(), agent_done: () => run.refresh(),
+    node: () => refreshSoon(), run: () => { refreshSoon(); refreshBoot(); }, error: () => refreshSoon(), agent_done: () => refreshSoon(),
     log: (d) => setLogs(l => [...l.slice(-400), { ts: new Date().toISOString(), type: 'log', data: d }]),
-    delta: (d) => { setTab('stream'); setStream(s => (s + d.text).slice(-4000)); },
+    delta: (d) => {
+      setTab('stream');
+      streamBufRef.current = (streamBufRef.current + (d?.text || '')).slice(-4000);
+      if (!streamTimerRef.current) streamTimerRef.current = setTimeout(flushStream, 80);
+    },
   };
   useSSE('/api/runs/' + id + '/events', hs, [id]);
+  useEffect(() => () => { clearTimeout(refreshTimerRef.current); refreshTimerRef.current = 0; clearTimeout(streamTimerRef.current); streamTimerRef.current = 0; }, [id]);
   useEffect(() => { if (r && sel == null) setSel(r.current || r.nodes.find(n => n.status !== 'done')?.key || 'ingest'); }, [r && r.current, sel]);
-  useEffect(() => { setLogs([]); setStream(''); setSel(null); }, [id]);
+  useEffect(() => { setLogs([]); setStream(''); setSel(null); streamBufRef.current = ''; }, [id]);
   const graph = useMemo(() => buildGraph(r?.nodes || []), [r?.nodes]);
-  const nodes = graph.nodes.map(nd => ({ ...nd, selected: nd.id === sel }));
+  const nodes = useMemo(() => graph.nodes.map(nd => ({ ...nd, selected: nd.id === sel })), [graph, sel]);
   const node = r?.nodes.find(n => n.key === sel);
   const full = r?.nodes?.find(n => n.key === sel);
   const act = r && ACTIVE.includes(r.status);

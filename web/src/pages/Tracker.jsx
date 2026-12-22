@@ -1,6 +1,6 @@
 // AI 学术追踪：御三家实验室 + GitHub 动态；时间线 / 同期交卷 / GitHub / 覆盖审计 / 精读队列
 import React, { useEffect, useRef, useState } from 'react';
-import { usePoll, useSSE, post, put, qs, fmt, labColor, FIELDS, STATUS } from '../api.js';
+import { usePoll, useSSE, useDebounced, post, put, qs, fmt, labColor, FIELDS, STATUS } from '../api.js';
 import { nav, useApp } from '../app.jsx';
 import { Card, Stat, Chip, Btn, Input, Select, Toggle, Modal, Field, Empty, Err, Tabs, Spin, BarRows, Textarea, Fold, LoadGate } from '../ui.jsx';
 
@@ -24,12 +24,16 @@ const srcLinks = (sources) => (sources || []).map(s => {
 
 export default function Tracker() {
   const { boot, refreshBoot, toast } = useApp();
-  const ov = usePoll('/api/tracker/overview', 12000); const repos = usePoll('/api/tracker/repos', 30000); const audit = usePoll('/api/tracker/audit', 30000);
-  const hubOv = usePoll('/api/tracker/hubs?size=1', 30000);
   const [tab, setTab] = useState('events'); const [f, setF] = useState({ status: '', lab: '', kind: '', major: false, min_level: '', q: '', page: 1 });
-  const items = usePoll('/api/tracker/items' + qs({ ...f, major: f.major ? 1 : '', size: 40 }), 15000, [qs({ ...f, size: 40 })]);
+  // 轮询按当前 Tab 条件挂载：概览常驻，其余接口只在对应 Tab 活跃时请求（避免根组件 5 路并发轮询）
+  const ov = usePoll('/api/tracker/overview', 15000);
+  const hubOv = usePoll(tab === 'hubs' || tab === 'events' ? '/api/tracker/hubs?size=1' : null, 30000);
+  const repos = usePoll(tab === 'github' ? '/api/tracker/repos' : null, 30000);
+  const audit = usePoll(tab === 'audit' ? '/api/tracker/audit' : null, 30000);
+  const itemsQ = qs({ ...f, size: 40 });
+  const items = usePoll(tab === 'timeline' ? '/api/tracker/items' + qs({ ...f, major: f.major ? 1 : '', size: 40 }) : null, 15000, [itemsQ]);
   const [backfill, setBackfill] = useState(false); const [sched, setSched] = useState(false); const [since, setSince] = useState(''); const [, setBusy] = useState('');
-  useSSE('/api/tracker/events', { state: () => ov.refresh(), backfill: () => ov.refresh(), scan: () => { ov.refresh(); hubOv.refresh(); }, hub: () => { ov.refresh(); hubOv.refresh(); } });
+  useSSE('/api/tracker/events', { state: () => ov.refresh(), backfill: () => ov.refresh(), scan: () => { ov.refresh(); hubOv.refresh(); }, hub: () => { ov.refresh(); hubOv.refresh(); } }, []);
   const o = ov.data;
   const tabRef = useRef(null);
   // 切 Tab 时把 Tab 栏滚到视口顶部：顶部概览折叠后 Tab 栏本来就在首屏，展开概览时也能立刻看到内容变化
@@ -106,11 +110,13 @@ const VC = { certified: 'done', lean: 'done', review: 'wait', preprint: 'wait', 
 function EventsPanel() {
   const { toast, refreshBoot } = useApp();
   const [stage, setStage] = useState(''); const [q, setQ] = useState(''); const [edit, setEdit] = useState(null); const [busy, setBusy] = useState(false);
-  const d = usePoll('/api/tracker/event-ledger' + qs({ stage, q }), 45000, [stage, q]);
+  // 搜索输入防抖 300ms 再触发请求
+  const qDeb = useDebounced(q, 300);
+  const d = usePoll('/api/tracker/event-ledger' + qs({ stage, q: qDeb }), 45000, [stage, qDeb]);
   const act = async (fn, ok) => { try { const r = await fn(); d.refresh(); refreshBoot(); ok && toast(typeof ok === 'function' ? ok(r) : ok); return r; } catch (e) { toast(e.message, 'err'); } };
   const o = d.data; const S = o?.stats; const rows = o?.items || [];
   const main = rows.filter(r => r.stage !== 'candidate'); const cand = rows.filter(r => r.stage === 'candidate');
-  const [shown, setShown] = useState(30); useEffect(() => { setShown(30); }, [q, stage]);
+  const [shown, setShown] = useState(30); useEffect(() => { setShown(30); }, [qDeb, stage]);
   if (!d.data && d.loading) return <LoadGate q={d} label="加载事件台账…" />;
   if (!d.data) return <LoadGate q={d} />;
   return <>
@@ -255,7 +261,8 @@ const ORIGIN_C = { ai: ['AI 发现的结果', 'var(--err)'], formalization: ['AI
 function HubPanel({ labs, onRead }) {
   const { toast } = useApp();
   const [f, setF] = useState({ hub: '', origin: '', verified: '', role: 'principal', solved: false, min_level: '', q: '', sort: 'date', page: 1 });
-  const key = qs({ ...f, solved: f.solved ? 1 : '', size: 40 });
+  const qDeb = useDebounced(f.q, 300);
+  const key = qs({ ...f, q: qDeb, solved: f.solved ? 1 : '', size: 40 });
   const d = usePoll('/api/tracker/hubs' + key, 30000, [key]);
   const [busy, setBusy] = useState(false);
   const set = (patch) => setF(s => ({ ...s, ...patch, page: 1 }));

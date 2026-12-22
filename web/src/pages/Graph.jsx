@@ -3,7 +3,7 @@
 // rAF 统一驱动节点位置与画面（轻微漂浮 + 鼠标视差；prefers-reduced-motion 下静止，仅交互重绘）。
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { forceSimulation, forceManyBody, forceLink, forceCenter, forceCollide, forceX, forceY } from 'd3-force';
-import { useFetch, qs, FIELDS, labId, labName, labColor } from '../api.js';
+import { useFetch, useDebounced, qs, FIELDS, labId, labName, labColor } from '../api.js';
 import { nav } from '../app.jsx';
 import { Card, Chip, Btn, Input, Select, Empty, Spin, Legend, Err } from '../ui.jsx';
 
@@ -43,7 +43,7 @@ function readPalette(el) {
 }
 
 // 舞台：canvas（星尘/光晕/连线）+ DOM 节点层 + 缩放平移；hover 优先、其次选中作为聚焦节点
-function GraphStage({ nodes, edges, shown, vis, deg, sel, onSelect }) {
+const GraphStage = React.memo(function GraphStage({ nodes, edges, shown, vis, deg, sel, onSelect }) {
   const stageRef = useRef(null), canvasRef = useRef(null), layerRef = useRef(null), zoomTxtRef = useRef(null);
   const nodeEls = useRef(new Map());     // id -> .gnode 元素（rAF 只改 transform，不触发 React 重渲染）
   const worldRef = useRef(new Map());    // id -> { x, y } 世界坐标（d3-force tick 写入）
@@ -72,10 +72,19 @@ function GraphStage({ nodes, edges, shown, vis, deg, sel, onSelect }) {
   liveRef.current = { nodes, shown, vis, deg, sel, meta, ranked, rScale, baseEdges, haloTop };
 
   const syncHud = useCallback(() => { const t = zoomTxtRef.current; if (t) t.textContent = Math.round(viewRef.current.zoom * 100) + '%'; }, []);
-  const bindNode = (id) => (el) => {
-    if (el) { nodeEls.current.set(id, el); if (!el.style.transform) el.style.transform = 'translate3d(-9999px,-9999px,0)'; }
-    else nodeEls.current.delete(id);
-  };
+  // 每个节点 id 的 ref 回调只创建一次，避免每次重渲染 React 先置 null 再绑新元素导致节点位置抖动
+  const bindCache = useRef(new Map());
+  const bindNode = useCallback((id) => {
+    let fn = bindCache.current.get(id);
+    if (!fn) {
+      fn = (el) => {
+        if (el) { nodeEls.current.set(id, el); if (!el.style.transform) el.style.transform = 'translate3d(-9999px,-9999px,0)'; }
+        else { nodeEls.current.delete(id); bindCache.current.delete(id); }
+      };
+      bindCache.current.set(id, fn);
+    }
+    return fn;
+  }, []);
 
   // rAF 渲染循环：只挂载一次。d3-force 只管布局，节点位移 / 光晕 / 连线 / 星尘全在同一帧里画。
   useEffect(() => {
@@ -535,26 +544,28 @@ function GraphStage({ nodes, edges, shown, vis, deg, sel, onSelect }) {
       <div className="ghint">悬停高亮 · 点击查看关系 · 双击进入论文 · 滚轮缩放 · 拖拽平移{baseEdges.length < shown.length ? ` · 边较多，仅绘制各节点权重最高的连线（${baseEdges.length}/${shown.length}）` : ''}</div>
     </div>
   );
-}
+});
 
 export default function Graph() {
   const [f, setF] = useState({ source: '', lab: '', field: '', q: '' }); const [sel, setSel] = useState(null); const [kinds, setKinds] = useState({ semantic: 1, related: 1, cite: 1, tag: 1, burst: 1 });
   // topk=4：后端每节点每类只回权重最高的 4 条边（响应 ~1.1MB → ~250KB），edgesTotal 是全量边数
-  const kq = qs({ ...f, limit: 600, topk: 4 });
+  // 搜索框输入防抖 300ms 再发请求
+  const qDeb = useDebounced(f.q, 300);
+  const kq = qs({ ...f, q: qDeb, limit: 600, topk: 4 });
   const g = useFetch('/api/graph' + kq, [kq]);
   const data = g.data;
   const nodes = data?.nodes || EMPTY, edges = data?.edges || EMPTY;
   const edgesTotal = data?.edgesTotal ?? edges.length;
   const shown = useMemo(() => edges.filter(e => kinds[e.kind]), [edges, kinds]);
   const deg = useMemo(() => { const d = {}; for (const e of shown) { d[e.a] = (d[e.a] || 0) + 1; d[e.b] = (d[e.b] || 0) + 1; } return d; }, [shown]);
-  const selN = sel ? nodes.find(n => n.id === sel) : null;
+  const selN = useMemo(() => sel ? nodes.find(n => n.id === sel) || null : null, [nodes, sel]);
   // 孤立节点（当前边类型下无任何连接）默认不画；可一键显示，避免几百个点叠在一起
   const [hideIso, setHideIso] = useState(true);
-  const linked = nodes.filter(n => deg[n.id] || (selN && selN.id === n.id));
-  const vis = hideIso ? linked : nodes;
-  const isoCount = nodes.length - nodes.filter(n => deg[n.id]).length;
-  const nb = selN ? [...new Set(shown.filter(e => e.a === selN.id || e.b === selN.id).map(e => e.a === selN.id ? e.b : e.a))] : [];
-  const bySource = ['manual', 'tracker'].map(s => [s === 'manual' ? '手动导入' : '追踪器', nodes.filter(n => n.source === s).length]);
+  const linked = useMemo(() => nodes.filter(n => deg[n.id] || (selN && selN.id === n.id)), [nodes, deg, selN]);
+  const vis = useMemo(() => hideIso ? linked : nodes, [hideIso, linked, nodes]);
+  const isoCount = useMemo(() => { let c = 0; for (const n of nodes) if (!deg[n.id]) c++; return c; }, [nodes, deg]);
+  const nb = useMemo(() => selN ? [...new Set(shown.filter(e => e.a === selN.id || e.b === selN.id).map(e => e.a === selN.id ? e.b : e.a))] : [], [selN, shown]);
+  const bySource = useMemo(() => ['manual', 'tracker'].map(s => [s === 'manual' ? '手动导入' : '追踪器', nodes.filter(n => n.source === s).length]), [nodes]);
   // 实验室先归一再聚合：数据库存的是 id（openai / anthropic / google），历史值里可能混有展示名或大小写变体，
   // 直接对原始值做 Set 去重会把同一个实验室裂成多个下拉项 / 图例项，配色也会全部落到同一个兜底色。
   const labList = useMemo(() => {

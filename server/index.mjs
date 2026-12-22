@@ -2,6 +2,7 @@
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
+import { gzipSync } from 'node:zlib';
 import { ROOT, DATA_DIR } from './db.mjs';
 import { mathDir } from './mathuniverse.mjs';
 import { seedEvents } from './tracker/events.mjs';
@@ -11,6 +12,12 @@ import { seed } from './skills.mjs';
 import { resumeInterrupted } from './pipeline/engine.mjs';
 import { startScheduler } from './tracker/index.mjs';
 import { mode as llmMode } from './llm/index.mjs';
+import { scheduleVectorSync } from './search.mjs';
+
+// 静态资源 gzip 内存缓存（R8-P1-09）：首次按 mtime/size 压一次，之后直接回传；
+// hashed 资产长缓存 immutable + ETag/304，HTML 保持 no-store。
+const gzipCache = new Map();
+const COMPRESS_EXT = /\.(?:js|css|html|json|svg)$/i;
 
 seed();
 // 慢请求观测（R3-5）：耗时 ≥ PAPERFLOW_SLOW_MS（默认 1000ms）的 API 请求向 stderr 打一行，便于定位阻塞事件循环的聚合/IO 请求
@@ -81,7 +88,28 @@ async function handler(req, res) {
   const rel = path.relative(dist, file);
   if (rel.startsWith('..') || path.isAbsolute(rel) || !fs.existsSync(file) || fs.statSync(file).isDirectory()) file = path.join(dist, 'index.html');
   const ext = path.extname(file);
-  res.writeHead(200, { 'Content-Type': MIME[ext] || 'application/octet-stream', 'Cache-Control': ext === '.html' ? 'no-store' : 'max-age=3600' });
+  const st = fs.statSync(file);
+  const etag = `W/"${st.size.toString(16)}-${Math.floor(st.mtimeMs).toString(16)}"`;
+  const hashed = pathname.startsWith('/assets/') && /-[A-Za-z0-9_-]{8,}\.[A-Za-z0-9]+$/.test(pathname);
+  const cacheControl = ext === '.html' ? 'no-store' : hashed ? 'public, max-age=31536000, immutable' : 'public, max-age=3600';
+  if (req.headers['if-none-match'] === etag) { res.writeHead(304, { ETag: etag, 'Cache-Control': cacheControl }); return res.end(); }
+  const mime = MIME[ext] || 'application/octet-stream';
+  const acceptsGzip = /\bgzip\b/i.test(String(req.headers['accept-encoding'] || ''));
+  if (acceptsGzip && COMPRESS_EXT.test(ext)) {
+    let ent = gzipCache.get(file);
+    if (!ent || ent.mtimeMs !== st.mtimeMs || ent.size !== st.size) {
+      try {
+        ent = { mtimeMs: st.mtimeMs, size: st.size, buf: gzipSync(fs.readFileSync(file), { level: 6 }) };
+        if (gzipCache.size >= 64) gzipCache.delete(gzipCache.keys().next().value);
+        gzipCache.set(file, ent);
+      } catch { ent = null; }
+    }
+    if (ent) {
+      res.writeHead(200, { 'Content-Type': mime, 'Content-Encoding': 'gzip', 'Content-Length': ent.buf.length, 'Cache-Control': cacheControl, ETag: etag, Vary: 'Accept-Encoding' });
+      return res.end(ent.buf);
+    }
+  }
+  res.writeHead(200, { 'Content-Type': mime, 'Content-Length': st.size, 'Cache-Control': cacheControl, ETag: etag, Vary: 'Accept-Encoding' });
   // 静态文件流错误兜底（文件在 stat 之后、读取之前消失等），避免未监听的 error 事件打挂进程
   const rs = fs.createReadStream(file);
   rs.on('error', () => { if (!res.headersSent) json(res, 500, { error: '文件读取失败' }); else res.destroy(); });
@@ -105,6 +133,8 @@ const start = (port, tries = 0) => new Promise((resolve) => {
     // 启动日志按默认路由口径（默认 Agent；tracker.agentOnly=false 且模型可用时才显示 model）
     const mode = llmMode();
     try { const r = seedEvents(); if (r.seeded) console.log(`  事件台账：新增 ${r.seeded} 个事件`); } catch (e) { console.error('[events] seed', e.message); }
+    // 后台补齐检索向量（不阻塞首屏；GET /api/search 本身只读不写库）
+    try { scheduleVectorSync(3000); } catch {}
   console.log(`\n  PaperFlow 已启动  →  http://127.0.0.1:${port}${HOST !== '127.0.0.1' && HOST !== 'localhost' ? `（监听 ${HOST}，请只通过本机端口映射访问）` : ''}\n  数据目录 ${DATA_DIR} · 恢复未完成运行 ${resumed} 个 · LLM 模式 ${mode}\n`);
     resolve(port);
   });

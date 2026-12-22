@@ -2,15 +2,26 @@
 import React from 'react';
 import { usePoll, fmt, FIELDS } from '../api.js';
 import { useApp, nav } from '../app.jsx';
-import { Card, Stat, Chip, BarRows, StackCols, Donut, Legend, Btn, Empty } from '../ui.jsx';
+import { Card, Stat, Chip, BarRows, StackCols, Donut, Legend, Btn, Empty, Spin } from '../ui.jsx';
 import { MiniFlow } from '../pages/blocks/MiniFlow.jsx';
 
 const STATUS_TONE = { done: 'done', running: 'run', waiting_agent: 'agent', queued: 'wait', failed: 'fail', cancelled: 'idle' };
 
 export default function Dashboard() {
   const { refreshBoot } = useApp();
-  const stats = usePoll('/api/stats', 12000); const runs = usePoll('/api/runs?limit=8', 8000); const models = usePoll('/api/models', 15000); const usage = usePoll('/api/usage', 15000);
-  const s = stats.data; if (!s) return stats.error ? <div className="empty">统计加载失败：{stats.error}</div> : <div className="empty">正在加载统计…</div>;
+  const stats = usePoll('/api/stats', 12000);
+  const s = stats.data;
+  // 首屏只先打 stats；其余请求等 stats 到达后再挂载，减少冷启动并发
+  const runs = usePoll(s ? '/api/runs?limit=8' : null, 8000); const models = usePoll(s ? '/api/models' : null, 15000); const usage = usePoll(s ? '/api/usage' : null, 15000);
+  if (!s) return <>
+    <div className="page-h">
+      <div><h1>仪表盘</h1><p>论文资产、精读工作流、模型路由与学术追踪的实时状态</p></div>
+    </div>
+    {stats.error ? <div className="empty">统计加载失败：{stats.error}</div> : <>
+      <div className="grid g3">{[0, 1, 2, 3, 4, 5].map(i => <div key={i} className="stat skel"><div className="skel-l" style={{ width: '42%' }} /><div className="skel-l" style={{ width: '66%', height: 14 }} /><div className="skel-l" style={{ width: '54%' }} /></div>)}</div>
+      <div className="grid g23 mt"><div className="card skel-card"><Spin>正在加载统计…</Spin></div><div className="card skel-card" /><div className="grid g4 mt skel-row">{[0, 1, 2, 3].map(i => <div key={i} className="card skel-card" />)}</div></div>
+    </>}
+  </>;
   const P = s.papers; const T = s.tracker; const router = s.router;
   const modelsExist = (router.models?.length || 0) > 0;
   const active = (runs.data?.items || []).filter(r => ['queued', 'running', 'waiting_agent'].includes(r.status));

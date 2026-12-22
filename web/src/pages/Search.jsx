@@ -70,6 +70,6 @@ export default function Search() {
         </div>)}</div>}
       </div>}
     </Card>
-    <Card title="说明"><KV items={[['检索源', 'papers_fts（FTS5 unicode61）+ paper_vectors（96 维本地哈希向量，无外部 embedding 依赖）'], ['融合', 'RRF（k=60）；mode=hybrid|fts|vector'], ['向量同步', '检索/问答时自动增量同步；POST /api/search/reindex 可强制重建']]} /></Card>
+    <Card title="检索与问答说明"><KV items={[['检索源', 'papers_fts（FTS5 unicode61）+ paper_vectors（96 维本地哈希向量，无外部 embedding 依赖）'], ['融合', 'RRF（k=60）；mode=hybrid|fts|vector'], ['向量同步', '论文写入/修改自动入队、后台异步增量嵌入；POST /api/search/reindex 可强制全量重建']]} /></Card>
   </div>;
 }

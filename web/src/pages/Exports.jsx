@@ -1,6 +1,6 @@
 // 导出中心：单篇（MD / JSON / HTML / DOCX / PPTX）· 批量（BibTeX / CSV / JSON）· 全库备份
 import React, { useState } from 'react';
-import { useFetch, dl, qs } from '../api.js';
+import { useFetch, useDebounced, dl, qs } from '../api.js';
 import { nav } from '../app.jsx';
 import { Card, Btn, Input, Select, Empty, Markdown } from '../ui.jsx';
 
@@ -9,10 +9,12 @@ const BULK = [['bibtex', 'BibTeX', '.bib'], ['ris', 'RIS 引文', '.ris'], ['zot
 
 export default function Exports() {
   const [f, setF] = useState({ source: '', status: 'read', field: '', q: '' });
-  const list = useFetch('/api/papers' + qs({ ...f, size: 200 }), [qs({ ...f, size: 200 })]);
+  const qDeb = useDebounced(f.q, 300);
+  const qk = qs({ ...f, q: qDeb, size: 200 });
+  const list = useFetch('/api/papers' + qk, [qk]);
   const [preview, setPreview] = useState(null);
   const items = list.data?.items || [];
-  const bulkUrl = (fmt) => '/api/papers/export?format=' + fmt + qs({ ...f, status: '' });
+  const bulkUrl = (fmt) => '/api/papers/export?format=' + fmt + qs({ ...f, q: qDeb, status: '' });
   return <div className="grid g23">
     <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
       <div className="page-h" style={{ marginBottom: 0 }}><div><h1>导出中心</h1><p>单篇精读成果多格式导出；批量引文/表格；全库备份</p></div><div className="actions"><Btn primary onClick={() => dl('/api/backup')}>⬇ 全库备份 (zip)</Btn></div></div>

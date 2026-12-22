@@ -140,6 +140,9 @@ test('search: 本地哈希向量确定性 + 相似度排序（R4-1）', () => {
 test('routes: 混合检索与 RAG 问答（抽取式回退 + 引用）进程内可用（R4-1）', async () => {
   run("INSERT INTO papers(id,source,kind,title,abstract,status,collections,tags,sources,meta,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
     'p_search_probe', 'manual', 'paper', 'Transformer attention mechanisms for long context', 'We study attention routing and sparse retrieval in transformer models.', 'read', '["inbox"]', '["transformer"]', '["manual"]', '{}', '2026-12-22T00:00:00.000Z', '2026-12-22T00:00:00.000Z');
+  // 检索向量改为后台增量/显式 reindex（R8-P1-01：GET /api/search 不再同步写库）；建索引后再查
+  const reindex0 = await call('POST', '/api/search/reindex', {});
+  assert.equal(reindex0.status, 200); assert.ok(reindex0.json.indexed >= 1, 'reindex 后应写入向量');
   const s1 = await call('GET', '/api/search', undefined, { q: 'transformer attention' });
   assert.equal(s1.status, 200);
   assert.ok(s1.json.items.some(x => x.id === 'p_search_probe'), '混合检索应命中测试论文');

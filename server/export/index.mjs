@@ -88,13 +88,14 @@ export function exportPaper(p, format) {
 // 导出专用窄列：不含 meta（实测 45.0 MB）/ reading（6.0 MB）/ figures。
 // BibTeX 与 CSV 不需要它们，而「导出全部」此前受 listPapers 的 200 行上限所限，只导出 200 条（台账 F-01）。
 // 放开上限的同时必须换列，否则 13,918 篇会在内存里拼约 68 MB 再序列化。
-export const EXPORT_COLS = `id,source,kind,title,title_zh,authors,year,doi,arxiv_id,venue,abstract,pages,published_date,status,collections,tags,rating,notes,lab,field,tracker_status,sources,research_type,created_at,import_type,url,json_extract(reading,'$.one_line') AS one_line,json_extract(reading,'$.importance') AS importance`;
+export const EXPORT_COLS = `id,source,kind,title,title_zh,authors,year,doi,arxiv_id,venue,abstract,pages,published_date,status,collections,tags,rating,notes,lab,field,tracker_status,sources,research_type,created_at,import_type,url,one_line,importance`;
 // 批量导出上限（台账 F-26）：UI 文案承诺「最多 2000 篇」，查询侧必须有 LIMIT；筛选参数仍由调用方（paperFilter）传入。
 export const EXPORT_LIMIT = 2000;
-export function exportPapers(W, params, order, { withReading = false, limit = EXPORT_LIMIT } = {}) {
+export function exportPapers(W, params, order, { withReading = false, limit = EXPORT_LIMIT, offset = 0 } = {}) {
   const cols = withReading ? `${EXPORT_COLS},reading` : EXPORT_COLS;
   const lim = Math.max(1, Math.min(EXPORT_LIMIT, +limit || EXPORT_LIMIT));
-  return q(`SELECT ${cols} FROM papers WHERE ${W} ORDER BY ${order} LIMIT ?`, ...params, lim)
+  const off = Math.max(0, +offset || 0);
+  return q(`SELECT ${cols} FROM papers WHERE ${W} ORDER BY ${order} LIMIT ? OFFSET ?`, ...params, lim, off)
     .map(r => ({ ...r, authors: J(r.authors, []), tags: J(r.tags, []), collections: J(r.collections, []), ...(withReading ? { reading: J(r.reading, null) } : {}) }));
 }
 

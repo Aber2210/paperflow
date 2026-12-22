@@ -152,7 +152,8 @@ function Skills() {
 
 function Profile() {
   const { boot, refreshBoot, toast } = useApp(); const [name, setName] = useState(boot.settings?.['profile.name'] || ''); const [text, setText] = useState(boot.settings?.['profile.research'] || ''); const [fields, setFields] = useState(boot.settings?.['tracker.userResearchFields'] || ['cs']);
-  useEffect(() => { setName(boot.settings?.['profile.name'] || ''); setText(boot.settings?.['profile.research'] || ''); }, [boot.settings?.['profile.research']]);
+  const nameV = boot.settings?.['profile.name'] || '', researchV = boot.settings?.['profile.research'] || '';
+  useEffect(() => { setName(nameV); setText(researchV); }, [nameV, researchV]);
   return <div className="grid g23"><Card title="研究背景（个性化分析依据）">
     <Field label="称呼"><Input value={name} onChange={e => setName(e.target.value)} /></Field>
     <Field label="研究背景" hint="注入板块 10/11 与追踪器判定"><Textarea style={{ minHeight: 280 }} value={text} onChange={e => setText(e.target.value)} placeholder={'研究方向：例如 近眼显示 / 计算成像\n关注问题：…\n当前课题：…\n已读代表工作：…\n偏好方法与评价标准：…'} /></Field>
@@ -162,7 +163,10 @@ function Profile() {
 }
 
 function Pipeline() {
-  const { boot, refreshBoot, toast } = useApp(); const s = boot.settings || {}; const [d, setD] = useState({}); useEffect(() => setD({ sc: s['pipeline.shortCircuitTokens'], qa: s['pipeline.qaCritic'], fig: s['pipeline.maxFiguresPerCall'], budget: s['agent.budgetTokens'], wait: s['agent.maxWaitingRuns'] }), [boot]);
+  const { boot, refreshBoot, toast } = useApp(); const s = boot.settings || {};
+  // 只在对应设置值真正变化时重置表单；bootstrap 轮询（对象引用变化）不再覆盖用户正在编辑的输入
+  const vSc = s['pipeline.shortCircuitTokens'], vQa = s['pipeline.qaCritic'], vFig = s['pipeline.maxFiguresPerCall'], vBudget = s['agent.budgetTokens'], vWait = s['agent.maxWaitingRuns'];
+  const [d, setD] = useState({}); useEffect(() => setD({ sc: vSc, qa: vQa, fig: vFig, budget: vBudget, wait: vWait }), [vSc, vQa, vFig, vBudget, vWait]);
   const save = async () => { await put('/api/settings', { 'pipeline.shortCircuitTokens': +d.sc, 'pipeline.qaCritic': !!d.qa, 'pipeline.maxFiguresPerCall': +d.fig, 'agent.budgetTokens': +d.budget, 'agent.maxWaitingRuns': +d.wait }); refreshBoot(); toast('已保存'); };
   return <div className="grid g23"><Card title="流水线与上下文编译"><div className="grid" style={{ gap: 12 }}>
     <Field label="直通阈值（tokens）" hint="全文 ≤ 阈值时跳过分片精读，零信息损失"><Input type="number" value={d.sc ?? ''} onChange={e => setD({ ...d, sc: e.target.value })} /></Field>
@@ -179,8 +183,9 @@ function Cost() {
   const { boot, refreshBoot, toast } = useApp(); const s = boot.settings || {};
   const raw = s['llm.pricing'];
   const initial = typeof raw === 'string' ? raw : raw ? JSON.stringify(raw, null, 2) : PRICING_TPL;
+  const dailyV = s['llm.dailyBudgetUsd'] ?? 0, monthlyV = s['llm.monthlyBudgetUsd'] ?? 0;
   const [d, setD] = useState({});
-  useEffect(() => setD({ price: initial, daily: s['llm.dailyBudgetUsd'] ?? 0, monthly: s['llm.monthlyBudgetUsd'] ?? 0 }), [boot]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => setD({ price: initial, daily: dailyV, monthly: monthlyV }), [initial, dailyV, monthlyV]);
   const usage = usePoll('/api/usage', 15000);
   const u = usage.data; const b = u?.budget;
   const save = async () => {

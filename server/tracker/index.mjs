@@ -5,7 +5,7 @@ import { scanOpenAlex, scanArxivRoster, scanArxivProgress, scanGithub, labs, lab
 import { scanHubs } from './hub.mjs';
 import { scanArxivAiMention, applyVerify, verifyStale } from './events.mjs';
 import { pumpDigest, saveBrief, digestCounts } from './digest.mjs';
-import { startRun, activeRuns, fallbackStaleWaiting, recoverOrphanWaiting, cleanupPendingAgentTasks } from '../pipeline/engine.mjs';
+import { startRun, fallbackStaleWaiting, recoverOrphanWaiting, cleanupPendingAgentTasks } from '../pipeline/engine.mjs';
 import { syncMathUniverse } from '../mathuniverse.mjs';
 import { routeFor, llmCall, createAgentTask } from '../llm/index.mjs';
 import { getPrompt, fill } from '../skills.mjs';
@@ -41,7 +41,7 @@ function srcUpdate(id, name, kind, patch) {
 // ---------- 每日扫描 ----------
 export async function runScan({ manual = false } = {}) {
   if (scanning) return { skipped: true, reason: '已有扫描在进行中' };
-  scanning = true; emit('tracker', 'state', trackerState());
+  scanning = true; invalidateOverview(); emit('tracker', 'state', trackerState());
   const s = getSetting('tracker.schedule', {}); const look = s.lookbackDays || 21; const until = day();
   const cur = J(getSetting('tracker.cursor', null), null) || {};
   const since = addDays(cur.last || until, -look);
@@ -83,7 +83,7 @@ export async function runScan({ manual = false } = {}) {
     }
     setSetting('tracker.cursor', { last: until, previous: cur.last || null, since, runs: (cur.runs || 0) + 1 });
     setSetting('tracker.lastScanAt', now());
-  } finally { scanning = false; }
+  } finally { scanning = false; invalidateOverview(); }
   const summary = { at: now(), manual, since, until, ms: Date.now() - t0, results, errors: results.filter(r => r.error).length };
   setSetting('tracker.lastScan', summary);
   computeBursts();
@@ -97,6 +97,7 @@ export async function runBackfill({ since } = {}) {
   if (backfilling) return { skipped: true, reason: '已有回填在进行中' };
   if (!labs().length) throw Object.assign(new Error('未配置实验室'), { status: 400 });
   backfilling = true; const state = { running: true, started: now(), labs: {}, progress: null };
+  invalidateOverview();
   setSetting('tracker.backfillState', state); emit('tracker', 'state', trackerState());
   try {
     outer: for (const lab of labs()) for (const m of ['ror', 'raw']) {
@@ -242,7 +243,7 @@ export function applyJudge(itemId, d) {
   run('UPDATE tracker_items SET status=?, reason=?, lab=?, field=COALESCE(?,field), breakthrough_level=?, is_solved=?, payload=? WHERE id=?', status, `judge: ${String(d.reason || '').slice(0, 200)}`, labId, ['cs', 'math', 'physics', 'bio', 'neuro'].includes(d.field) ? d.field : null, Math.min(3, Math.max(0, +d.breakthrough_level || 0)), d.is_solved ? 1 : 0, S(pl), itemId);
   // 评审判定为非实验室论文时 lab 必须清空（原来 COALESCE 会保留旧 lab）
   if (it.paper_id) run('UPDATE papers SET tracker_status=?, lab=? WHERE id=?', status, labId, it.paper_id);
-  if (status === 'confirmed') computeBursts();
+  if (status === 'confirmed') scheduleBursts();
   invalidateOverview();
   return { itemId, status, lab: labId, level: d.breakthrough_level };
 }
@@ -281,7 +282,7 @@ export function onAgentTaskSubmitted(task, data) {
 function kickDigest() {
   return pumpDigest()
     .catch(e => { console.error('[tracker] digest', e.message); return null; })
-    .then(r => { invalidateOverview(); if (r && !r.skipped && (r.created || r.errors?.length)) { try { emit('tracker', 'digest', r); } catch {} } return r; });
+    .then(r => { if (r && !r.skipped && (r.created || r.errors?.length)) { invalidateOverview(); try { emit('tracker', 'digest', r); } catch {} } return r; });
 }
 let dueTimer = null;
 export function startScheduler() {
@@ -302,21 +303,24 @@ function bootCatchUp() {
   const last = getSetting('tracker.lastScanAt', null);
   if (!last || Date.now() - new Date(last).getTime() > 26 * 3600e3) runScan({ manual: false }).catch(e => console.error('[tracker]', e.message));
 }
+let ticking = false;
 async function tick() {
-  const s = getSetting('tracker.schedule', {});
-  try { pumpDeepRead(); } catch {}
-  // 等待 Agent 的运行若长期无人领取（且当前无 Agent 会话/无强制 agent），自动交还 provider 继续（见 engine.fallbackStaleWaiting）
-  try { fallbackStaleWaiting(); } catch (e) { console.error('[tracker] fallback', e.message); }
-  // 清理超时未认领的 pending 任务（无主任务取消；绑定运行的交还并唤醒孤儿等待运行），再回收无执行器的孤儿等待运行（R5-3）
-  try { cleanupPendingAgentTasks(); } catch (e) { console.error('[tracker] cleanup', e.message); }
-  try { recoverOrphanWaiting(); } catch (e) { console.error('[tracker] recover', e.message); }
-  kickDigest(); // 不 await：速读一轮可能耗时数分钟，避免阻塞到点的每日扫描
-  // MathUniverse 展示单源增量同步：内容无变化不写盘（R5-4；autoSync 关闭时跳过）
-  try { syncMathUniverse(); } catch (e) { console.error('[tracker] mathuniverse', e.message); }
-  if (!s.enabled) return;
-  const nowD = new Date(); const due = scheduleDue(s.time, nowD);
-  const last = getSetting('tracker.lastScanAt', null);
-  if (nowD >= due && (!last || new Date(last) < due)) await runScan({});
+  if (ticking) return;
+  ticking = true;
+  try {
+    const s = getSetting('tracker.schedule', {});
+    try { pumpDeepRead(); } catch {}
+    // 等待 Agent 的运行若长期无人领取（且当前无 Agent 会话/无强制 agent），自动交还 provider 继续（见 engine.fallbackStaleWaiting）
+    try { fallbackStaleWaiting(); } catch (e) { console.error('[tracker] fallback', e.message); }
+    // 清理超时未认领的 pending 任务（无主任务取消；绑定运行的交还并唤醒孤儿等待运行），再回收无执行器的孤儿等待运行（R5-3）
+    try { cleanupPendingAgentTasks(); } catch (e) { console.error('[tracker] cleanup', e.message); }
+    try { recoverOrphanWaiting(); } catch (e) { console.error('[tracker] recover', e.message); }
+    kickDigest(); // 不 await：速读一轮可能耗时数分钟，避免阻塞到点的每日扫描
+    if (!s.enabled) return;
+    const nowD = new Date(); const due = scheduleDue(s.time, nowD);
+    const last = getSetting('tracker.lastScanAt', null);
+    if (nowD >= due && (!last || new Date(last) < due)) await runScan({});
+  } finally { ticking = false; }
 }
 
 // 概览被三个轮询器同时打：/api/bootstrap（外壳 8s）、/api/tracker/overview（追踪页 6s）、/api/stats（仪表盘 6s）。
@@ -324,7 +328,7 @@ async function tick() {
 let _ovCache = null;
 export function invalidateOverview() { _ovCache = null; }
 export function trackerOverview() {
-  if (_ovCache && Date.now() - _ovCache.at < 3000) return _ovCache.val;
+  if (_ovCache && Date.now() - _ovCache.at < 15000) return _ovCache.val;
   const c = (sql, ...p) => q1(sql, ...p)?.c || 0;
   const val = {
     mode: routeFor('tracker'), scanning, backfilling, digest: digestCounts(),
@@ -353,7 +357,7 @@ export function trackerOverview() {
     byDay: q("SELECT event_date d, lab, COUNT(*) n FROM tracker_items WHERE kind='paper' AND status='confirmed' AND event_date >= ? GROUP BY event_date, lab ORDER BY event_date", addDays(day(), -60)),
     sources: q('SELECT * FROM tracker_sources ORDER BY id').map(r => ({ ...r, stats: J(r.stats, {}), cursor: J(r.cursor, {}) })),
     bursts: q('SELECT * FROM bursts ORDER BY score DESC, window_start DESC LIMIT 30').map(b => ({ ...b, labs: J(b.labs, []), paper_ids: J(b.paper_ids, []) })),
-    activeRuns: activeRuns().filter(r => r.kind === 'tracker').length,
+    activeRuns: q1("SELECT COUNT(*) c FROM runs WHERE kind='tracker' AND status IN ('queued','running','waiting_agent')").c,
   };
   _ovCache = { at: Date.now(), val };
   return val;
