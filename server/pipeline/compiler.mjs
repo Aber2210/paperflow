@@ -2,10 +2,25 @@
 export const CHARS_PER_TOKEN = 3.4;      // 非 CJK 字符 / token
 export const CJK_WEIGHT = 1.1;          // 每个 CJK 字符 ≈ token
 
+// 令牌估算：中短文本按内容缓存（R8-P2-02：同一段摘要/卡片/编译文本在重试与多节点间反复估算）；
+// 长文本不缓存，避免把整篇全文留在内存里；总缓存字符数有上限。
+const tokCache = new Map(); let tokCacheChars = 0;
+const TOK_CACHE_MAX_CHARS = 2_000_000;
 export function tok(s) {
   s = String(s || '');
+  const n = s.length;
+  if (n >= 40 && n <= 200000) {
+    const hit = tokCache.get(s);
+    if (hit !== undefined) return hit;
+    let cjk = 0, other = 0;
+    for (let i = 0; i < n; i++) { const c = s.charCodeAt(i); if ((c >= 0x2e80 && c <= 0x9fff) || (c >= 0xac00 && c <= 0xd7af) || (c >= 0xf900 && c <= 0xfaff) || (c >= 0xff00 && c <= 0xffef)) cjk++; else other++; }
+    const v = Math.ceil(cjk * CJK_WEIGHT + other / CHARS_PER_TOKEN);
+    while (tokCache.size && tokCacheChars + n > TOK_CACHE_MAX_CHARS) { const k = tokCache.keys().next().value; tokCacheChars -= k.length; tokCache.delete(k); }
+    if (n <= TOK_CACHE_MAX_CHARS) { tokCache.set(s, v); tokCacheChars += n; }
+    return v;
+  }
   let cjk = 0, other = 0;
-  for (let i = 0; i < s.length; i++) { const c = s.charCodeAt(i); if ((c >= 0x2e80 && c <= 0x9fff) || (c >= 0xac00 && c <= 0xd7af) || (c >= 0xf900 && c <= 0xfaff) || (c >= 0xff00 && c <= 0xffef)) cjk++; else other++; }
+  for (let i = 0; i < n; i++) { const c = s.charCodeAt(i); if ((c >= 0x2e80 && c <= 0x9fff) || (c >= 0xac00 && c <= 0xd7af) || (c >= 0xf900 && c <= 0xfaff) || (c >= 0xff00 && c <= 0xffef)) cjk++; else other++; }
   return Math.ceil(cjk * CJK_WEIGHT + other / CHARS_PER_TOKEN);
 }
 export function cut(s, maxTokens) {
@@ -54,16 +69,18 @@ export function chunkBlocks(blocks, { target = 2200, max = 3200 } = {}) {
   const flush = () => { if (cur) { chunks.push(cur); cur = null; } };
   for (const b of blocks) {
     let text = b.text;
-    if (tok(text) > max) { // 超长单块按句切分
-      const sentences = text.match(/[^.!?。！？]+[.!?。！?]+["”)]?\s*|\S+$/g) || [text];
+    let textTok = tok(text);
+    if (textTok > max) { // 超长单块按句切分
+      const sentences = text.match(/[^.!?。！？]+[.!?。！？]+["”)]?\s*|\S+$/g) || [text];
       text = '';
       let piece = '';
       for (const s of sentences) { if (tok(piece + s) > max) { text += piece + '\n[…]\n'; piece = ''; } piece += s; }
       text += piece;
+      textTok = tok(text);
     }
-    if (cur && (cur.tokens + tok(text) > target || (b.section !== cur.section && cur.tokens > target * 0.6))) flush();
+    if (cur && (cur.tokens + textTok > target || (b.section !== cur.section && cur.tokens > target * 0.6))) flush();
     if (!cur) cur = { id: 'c' + chunks.length, section: b.section, page: b.page, pages: new Set(), tokens: 0, parts: [], nBlocks: 0 };
-    cur.parts.push({ page: b.page, text }); cur.tokens += tok(text); if (b.page) cur.pages.add(b.page); cur.nBlocks++;
+    cur.parts.push({ page: b.page, text }); cur.tokens += textTok; if (b.page) cur.pages.add(b.page); cur.nBlocks++;
   }
   flush();
   for (const c of chunks) { c.pages = [...c.pages].sort((a, b) => a - b); c.tokenCount = c.tokens; c.text = c.parts.map(p => p.text).join('\n\n'); }
@@ -76,31 +93,35 @@ export function compile(items, budget) {
   budget = Math.max(1500, Math.floor(budget || 32000));
   const ledger = { budget, used: 0, items: [], dropped: [] };
   const sorted = [...items].sort((a, b) => (a.priority ?? 2) - (b.priority ?? 2) || (b.relevance || 0) - (a.relevance || 0));
+  // 同一项文本在一次 compile 里会被估算 4–6 次（R8-P2-02）：按项对象缓存全量 token 数
+  const tMemo = new WeakMap();
+  const tOf = (it) => { if (!it || typeof it !== 'object') return tok(it?.text ?? it); let v = tMemo.get(it); if (v === undefined) { v = tok(it.text); tMemo.set(it, v); } return v; };
   const plan = [];
   let remaining = budget - tok(sorted.map(i => `## ${i.title || i.key}\n`).join('')) - 40;
   for (const it of sorted) {
-    const full = tok(it.text); const soft = Math.min(it.softCap || full, it.hardCap || Infinity);
-    let take = Math.min(full, soft);
+    const fullTok = tOf(it); const soft = Math.min(it.softCap || fullTok, it.hardCap || Infinity);
+    let take = Math.min(fullTok, soft);
     if (take > remaining) { if (it.priority === 1) take = Math.max(Math.floor(remaining * 0.6), 200); else { ledger.dropped.push(it.key); continue; } }
-    plan.push({ it, take }); remaining -= take;
+    plan.push({ it, take, fullTok }); remaining -= take;
   }
   // 第二轮：用剩余预算扩展被软上限截断的项
   for (const p of plan) {
     if (remaining <= 0) break;
-    const full = tok(p.it.text), hard = p.it.hardCap || Infinity;
-    if (p.take < Math.min(full, hard)) { const extra = Math.min(full, hard) - p.take; const add = Math.min(extra, Math.floor(remaining * 0.5)); p.take += add; remaining -= add; }
+    const fullTok = p.fullTok, hard = p.it.hardCap || Infinity;
+    if (p.take < Math.min(fullTok, hard)) { const extra = Math.min(fullTok, hard) - p.take; const add = Math.min(extra, Math.floor(remaining * 0.5)); p.take += add; remaining -= add; }
   }
   const sections = [];
   for (const p of plan) {
-    const text = tok(p.it.text) > p.take ? cut(p.it.text, p.take) : p.it.text;
-    const t = tok(text);
+    const fullTok = p.fullTok;
+    const truncated = fullTok > p.take;
+    const text = truncated ? cut(p.it.text, p.take) : p.it.text;
+    const t = truncated ? tok(text) : fullTok;
     sections.push(`## ${p.it.title || p.it.key}\n${text}`);
-    ledger.items.push({ key: p.it.key, title: p.it.title, tokens: t, of: full(p.it), truncated: t < full(p.it) });
+    ledger.items.push({ key: p.it.key, title: p.it.title, tokens: t, of: fullTok, truncated: t < fullTok });
     ledger.used += t;
   }
   return { text: sections.join('\n\n'), ledger };
 }
-const full = (it) => tok(it.text);
 
 // ---------- 证据页码 ----------
 export function findPage(pages, quote, from = 0) {

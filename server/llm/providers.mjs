@@ -101,38 +101,66 @@ export async function chat(provider, model, o) {
     return null;
   };
   const send = async (b, stream, softened = false, bumped = false) => {
-    const ctl = new AbortController(); const timer = setTimeout(() => ctl.abort(), (o.timeout || 120) * 1000);
+    const ctl = new AbortController(); const ext = o.signal;
+    let abortReason = '';
+    const onExtAbort = () => { abortReason = 'cancelled'; try { ctl.abort(); } catch {} };
+    if (ext?.aborted) { abortReason = 'cancelled'; try { ctl.abort(); } catch {} }
+    else if (ext) ext.addEventListener('abort', onExtAbort, { once: true });
+    const totalTimer = setTimeout(() => { abortReason = abortReason || 'timeout'; try { ctl.abort(); } catch {} }, (o.timeout || 120) * 1000);
+    // 空闲超时（R8-P2-04）：响应头到达后开始计时，每收到一段数据重置；避免推理/大输出被总超时硬切或连接假死一直挂着
+    const IDLE_MS = Math.max(10000, +(o.idleTimeout || 60000));
+    let idleTimer = null;
+    const resetIdle = () => { if (idleTimer) clearTimeout(idleTimer); idleTimer = setTimeout(() => { abortReason = abortReason || 'idle'; try { ctl.abort(); } catch {} }, IDLE_MS); };
+    const clearIdle = () => { if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; } };
+    const abortErr = () => {
+      if (abortReason === 'cancelled' || ext?.aborted) return Object.assign(new Error('运行已取消'), { cancelled: true });
+      if (abortReason === 'idle') return new Error(`请求空闲超时（${Math.round(IDLE_MS / 1000)}s 无数据）`);
+      return new Error(`请求超时（${o.timeout || 120}s）`);
+    };
     try {
-      const res = await fetch(url, { method: 'POST', headers, body: JSON.stringify(b), signal: ctl.signal });
+      resetIdle();
+      let res;
+      try { res = await fetch(url, { method: 'POST', headers, body: JSON.stringify(b), signal: ctl.signal }); }
+      catch (e) { if (ctl.signal.aborted || abortReason) throw abortErr(); throw e; }
       if (!res.ok) {
+        clearIdle();
         const t = await res.text();
         // 兼容性回退：部分服务不支持 response_format / stream_options / max_tokens
         if (res.status === 400 || res.status === 422) {
-          if (b.response_format && /response_format|json_object/i.test(t)) { const nb = { ...b }; delete nb.response_format; return send(nb, stream); }
-          if (b.stream_options && /stream_options/i.test(t)) { const nb = { ...b }; delete nb.stream_options; return send(nb, stream); }
-          if (b.max_tokens && /max_completion_tokens|max_tokens/i.test(t)) { const nb = { ...b, max_completion_tokens: b.max_tokens }; delete nb.max_tokens; return send(nb, stream); }
+          if (b.response_format && /response_format|json_object/i.test(t)) { const nb = { ...b }; delete nb.response_format; return send(nb, stream, softened, bumped); }
+          if (b.stream_options && /stream_options/i.test(t)) { const nb = { ...b }; delete nb.stream_options; return send(nb, stream, softened, bumped); }
+          if (b.max_tokens && /max_completion_tokens|max_tokens/i.test(t)) { const nb = { ...b, max_completion_tokens: b.max_tokens }; delete nb.max_tokens; return send(nb, stream, softened, bumped); }
         }
         // 输入侧内容审核误杀：软化敏感词后重试一次（见文件上方 SOFTEN 注释）
         if (res.status === 400 && /Inappropriate input\/output/i.test(t) && !softened) {
           const nb = softenBody(b);
           if (JSON.stringify(nb) !== JSON.stringify(b)) {
             console.error(`[llm] 输入命中内容审核（400），按软化词典重试一次：${provider.name}/${model}`);
-            return send(nb, stream, true);
+            return send(nb, stream, true, bumped);
           }
         }
         throw new Error(`HTTP ${res.status}: ${t.replace(/\s+/g, ' ').slice(0, 240)}`);
       }
       if (stream && res.headers.get('content-type')?.includes('text/event-stream')) {
         let text = '', usage = null, buf = ''; const dec = new TextDecoder();
-        for await (const chunk of res.body) {
-          buf += dec.decode(chunk, { stream: true }); let i;
-          while ((i = buf.indexOf('\n')) >= 0) {
-            const line = buf.slice(0, i).trim(); buf = buf.slice(i + 1);
-            if (!line.startsWith('data:')) continue;
-            const d = line.slice(5).trim(); if (d === '[DONE]') continue;
-            try { const j = JSON.parse(d); const delta = j.choices?.[0]?.delta?.content; if (delta) { text += delta; o.onDelta?.(delta); } if (j.usage) usage = j.usage; } catch {}
+        const handleLine = (rawLine) => {
+          const line = rawLine.trim(); if (!line.startsWith('data:')) return;
+          const d = line.slice(5).trim(); if (d === '[DONE]') return;
+          try { const j = JSON.parse(d); const delta = j.choices?.[0]?.delta?.content; if (delta) { text += delta; o.onDelta?.(delta); } if (j.usage) usage = j.usage; } catch {}
+        };
+        try {
+          for await (const chunk of res.body) {
+            if (abortReason) throw abortErr();
+            resetIdle();
+            buf += dec.decode(chunk, { stream: true }); let i;
+            while ((i = buf.indexOf('\n')) >= 0) { const line = buf.slice(0, i); buf = buf.slice(i + 1); handleLine(line); }
           }
-        }
+        } catch (e) { if (ctl.signal.aborted || abortReason) throw abortErr(); throw e; }
+        // 流结束：flush 解码器残字节 + 处理末尾无换行的最后一行（R8-P2-04）
+        buf += dec.decode();
+        if (buf) for (const line of buf.split('\n')) handleLine(line);
+        clearIdle();
+        if (abortReason) throw abortErr();
         if (!text.trim()) {
           const nb = bumped ? null : bumpBudget(b);
           if (nb) return send(nb, stream, softened, true);
@@ -140,7 +168,10 @@ export async function chat(provider, model, o) {
         }
         return { text, usage };
       }
-      const d = await res.json();
+      resetIdle();
+      let d;
+      try { d = await res.json(); } catch (e) { if (ctl.signal.aborted || abortReason) throw abortErr(); throw e; }
+      clearIdle();
       let text = '';
       if (provider.protocol === 'anthropic') text = (d.content || []).map(c => c.text || '').join('');
       else if (provider.protocol === 'gemini') text = (d.candidates?.[0]?.content?.parts || []).map(x => x.text || '').join('');
@@ -155,7 +186,10 @@ export async function chat(provider, model, o) {
         throw new Error(`模型返回空内容（finish_reason=${reason}${thought ? '，reasoning 占用 ' + thought.length + ' 字符' : ''}）`);
       }
       return { text, usage: d.usage };
-    } finally { clearTimeout(timer); }
+    } finally {
+      clearTimeout(totalTimer); clearIdle();
+      if (ext) { try { ext.removeEventListener('abort', onExtAbort); } catch {} }
+    }
   };
   const r = await send(body, wantsStream);
   const usage = r.usage || {};

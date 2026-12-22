@@ -110,7 +110,11 @@ for (const [table, col, def] of [['nodes', 'deps', "TEXT NOT NULL DEFAULT '[]'"]
   if (!has) db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${def}`);
 }
 // 查重索引：按 DOI / arXiv 号查重是扫描入库的最热路径，没有索引时每条候选都要全表扫描（8000 篇时单次 80–90ms）
-db.exec('CREATE INDEX IF NOT EXISTS idx_papers_doi_nocase ON papers(doi COLLATE NOCASE); CREATE INDEX IF NOT EXISTS idx_papers_arxiv_nocase ON papers(arxiv_id COLLATE NOCASE); CREATE INDEX IF NOT EXISTS idx_tracker_items_paper ON tracker_items(paper_id);');
+// 合并冗余索引（R8-P2-09）：idx_tracker_items_paper 与 idx_ti_paper 定义完全相同，删除前者；
+// 旧库上已建好的重复索引由下方 DROP IF EXISTS 清掉。
+db.exec(`CREATE INDEX IF NOT EXISTS idx_papers_doi_nocase ON papers(doi COLLATE NOCASE);
+CREATE INDEX IF NOT EXISTS idx_papers_arxiv_nocase ON papers(arxiv_id COLLATE NOCASE);
+DROP INDEX IF EXISTS idx_tracker_items_paper;`);
 // 上传/导入按文件大小定位已有 PDF 时避免逐篇 stat（R8-P2-12）：仅按 id 取 size 的缓存由 import.mjs 维护；
 // WAL 下第二连接（备份/外部探针）写库等待上限由 busy_timeout 保证，不再立即 SQLITE_BUSY。
 // 调用账本按时间窗查询是排障第一入口（见交接文档 §3/§8.8），原先没有 ts 索引，每次都要全表扫。
@@ -315,6 +319,10 @@ CREATE TRIGGER IF NOT EXISTS papers_fts_ad AFTER DELETE ON papers BEGIN
   DELETE FROM papers_fts WHERE rowid = old.rowid;
 END;
 `);
+
+// R8-P2-09：sqlite_stat1 长期为空，查询规划器按默认选择性估计；打开连接后跑一次有界的 PRAGMA optimize
+// （无统计信息且发现需要时才 ANALYZE，代价受 SQLite 内部控制），并随超大表统计信息更新。
+try { db.exec('PRAGMA optimize;'); } catch { /* 统计信息更新失败不影响读写 */ }
 
 export function rowToPaper(r) {
   if (!r) return null;

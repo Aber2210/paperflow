@@ -22,12 +22,17 @@ export class Router {
   }
 }
 
-export function readBody(req, limit = 120 * 1024 * 1024) {
+// 请求体上限（R8-P2-11）：JSON 端点 8MB（此前 120MB），multipart 上传单独限额 256MB。
+// 超限返回 413；此前抛普通 Error 会被包装成 500。
+export const JSON_LIMIT = 8 * 1024 * 1024;
+export const MULTIPART_LIMIT = 256 * 1024 * 1024;
+export function readBody(req, limit = JSON_LIMIT) {
   return new Promise((resolve, reject) => {
-    const chunks = []; let size = 0;
-    req.on('data', (c) => { size += c.length; if (size > limit) { reject(new Error('请求体过大')); req.destroy(); } else chunks.push(c); });
-    req.on('end', () => resolve(Buffer.concat(chunks)));
-    req.on('error', reject);
+    const chunks = []; let size = 0; let done = false;
+    const fail = (e) => { if (done) return; done = true; reject(e); try { req.destroy(); } catch {} };
+    req.on('data', (c) => { if (done) return; size += c.length; if (size > limit) { fail(new HttpError(413, '请求体过大')); return; } chunks.push(c); });
+    req.on('end', () => { if (done) return; done = true; resolve(Buffer.concat(chunks)); });
+    req.on('error', (e) => { if (done) return; done = true; reject(e); });
   });
 }
 
@@ -53,7 +58,7 @@ export function sendBuffer(res, buf, mime, name, inline = false) {
   res.end(buf);
 }
 
-// 极简 multipart 解析：返回 { fields, files:[{name,filename,data}] }
+// 极简 multipart 解析：返回 { fields, files:[{name,filename,data}] }（整块 Buffer 版本，保留兼容/探针）
 export function parseMultipart(buf, boundary) {
   const del = Buffer.from('--' + boundary);
   const parts = []; let start = buf.indexOf(del) + del.length;
@@ -73,12 +78,65 @@ export function parseMultipart(buf, boundary) {
   return out;
 }
 
+// 流式 multipart 解析（R8-P2-11）：边读边按 boundary 切分，各 part 单独累积（不再整包双份 concat），
+// 仍返回与 parseMultipart 相同的 { fields, files:[{name,filename,data}] } 形状供现有路由使用。
+function classifyPart(out, head, data) {
+  const name = /name="([^"]*)"/.exec(head)?.[1]; const fn = /filename="([^"]*)"/.exec(head);
+  if (fn) out.files.push({ name, filename: fn[1], data }); else if (name) out.fields[name] = data.toString('utf8');
+}
+export async function parseMultipartStream(req, boundary, limit = MULTIPART_LIMIT) {
+  const del = Buffer.from('--' + boundary);
+  const sep = Buffer.from('\r\n--' + boundary);
+  const out = { fields: {}, files: [] };
+  let buf = Buffer.alloc(0); let total = 0; let stage = 'boundary'; let cur = null; let failed = null;
+  for await (const raw of req) {
+    if (failed) continue; // 已超限/结束：读完剩余数据（不缓存），避免半关闭 socket / 提前销毁连接导致无法返回 413
+    const chunk = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
+    total += chunk.length;
+    if (total > limit) { failed = new HttpError(413, '请求体过大'); buf = Buffer.alloc(0); cur = null; continue; }
+    if (stage === 'done') continue;
+    buf = buf.length ? Buffer.concat([buf, chunk]) : chunk;
+    while (true) {
+      if (stage === 'boundary') {
+        const i = buf.indexOf(del); if (i < 0) { if (buf.length > del.length) buf = buf.subarray(buf.length - del.length); break; }
+        buf = buf.subarray(i + del.length); stage = 'after'; continue;
+      }
+      if (stage === 'after') {
+        if (buf.length < 2) break;
+        if (buf[0] === 0x2d && buf[1] === 0x2d) { stage = 'done'; buf = Buffer.alloc(0); cur = null; break; }
+        if (buf[0] === 0x0d && buf[1] === 0x0a) { buf = buf.subarray(2); cur = { head: null, chunks: [], len: 0 }; stage = 'headers'; continue; }
+        stage = 'boundary'; continue;
+      }
+      if (stage === 'headers') {
+        const p = buf.indexOf('\r\n\r\n'); if (p < 0) break;
+        cur.head = buf.subarray(0, p).toString('utf8'); buf = buf.subarray(p + 4); stage = 'data'; continue;
+      }
+      if (stage === 'data') {
+        const p = buf.indexOf(sep);
+        if (p < 0) {
+          const keep = sep.length;
+          if (buf.length > keep) { const take = buf.length - keep; cur.chunks.push(buf.subarray(0, take)); cur.len += take; buf = buf.subarray(take); }
+          break;
+        }
+        if (p > 0) { cur.chunks.push(buf.subarray(0, p)); cur.len += p; }
+        const data = cur.len ? (cur.chunks.length === 1 ? cur.chunks[0] : Buffer.concat(cur.chunks, cur.len)) : Buffer.alloc(0);
+        classifyPart(out, cur.head, data); cur = null;
+        buf = buf.subarray(p + sep.length); stage = 'after'; continue;
+      }
+      break;
+    }
+  }
+  if (failed) throw failed;
+  if (stage === 'data' && cur) throw new HttpError(400, 'multipart 请求体不完整');
+  return out;
+}
+
 export async function parseRequest(req) {
   const ct = (req.headers['content-type'] || '').toLowerCase();
   if (ct.startsWith('multipart/form-data')) {
     const m = /boundary=(?:"([^"]+)"|([^;]+))/.exec(ct);
     if (!m) throw new HttpError(400, 'multipart 请求缺少 boundary');
-    return { ...parseMultipart(await readBody(req), (m[1] || m[2]).trim()), _type: 'multipart' };
+    return { ...(await parseMultipartStream(req, (m[1] || m[2]).trim())), _type: 'multipart' };
   }
   // 只接受 application/json。此前对「任意 <5MB 的请求体」都尝试 JSON.parse，
   // 于是 text/plain 的表单式跨站请求也能驱动全部写接口（CSRF，见问题台账 S-02）。
@@ -88,28 +146,35 @@ export async function parseRequest(req) {
     if (!raw.length) return {};
     throw new HttpError(415, '请求体必须是 application/json 或 multipart/form-data');
   }
-  const raw = await readBody(req);
+  const raw = await readBody(req, JSON_LIMIT);
   if (!raw.length) return {};   // 空体（DELETE / 无参 POST 仍带 JSON 头）
   try { return JSON.parse(raw.toString('utf8')); }
   catch { throw new HttpError(400, '请求体不是合法 JSON'); }
 }
 
 // ---- SSE 广播 ----
+// R8-P3：无订阅者直接短路（不构造消息/不 JSON.stringify）；空 Set 立即清理；慢客户端积压超阈值切断，避免内存无界增长。
 const sse = new Map();
+const SSE_MAX_BUFFER = 4 * 1024 * 1024;
+export function hasSse(key) { const set = sse.get(key); return !!(set && set.size); }
 export function sseInit(res, key) {
   res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive', 'X-Accel-Buffering': 'no' });
   res.write(': connected\n\n');
   if (!sse.has(key)) sse.set(key, new Set());
   sse.get(key).add(res);
   const hb = setInterval(() => res.write(': hb\n\n'), 25000);
-  reqCleanup(res, () => { clearInterval(hb); sse.get(key)?.delete(res); });
+  reqCleanup(res, () => { clearInterval(hb); const set = sse.get(key); if (set) { set.delete(res); if (!set.size) sse.delete(key); } });
   return res;
 }
 function reqCleanup(res, fn) { res.on('close', fn); }
 export function emit(key, type, data) {
-  const set = sse.get(key); if (!set) return;
+  const set = sse.get(key); if (!set || !set.size) return;
   const msg = `event: ${type}\ndata: ${JSON.stringify(data)}\n\n`;
-  for (const r of set) { try { r.write(msg); } catch { set.delete(r); } }
+  for (const r of [...set]) {
+    if (r.writableLength > SSE_MAX_BUFFER) { try { r.destroy(); } catch {} set.delete(r); continue; }
+    try { r.write(msg); } catch { set.delete(r); try { r.destroy(); } catch {} }
+  }
+  if (!set.size) sse.delete(key);
 }
 
 export function tmpFile(ext) { return path.join(TMP_DIR, randomUUID() + (ext ? '.' + ext.replace(/^\./, '') : '')); }

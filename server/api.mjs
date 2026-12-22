@@ -114,10 +114,13 @@ const fullPaper = (id) => { const raw = q1(`SELECT ${PAPER_COLS}, pdf_path, tex_
 router.get('/api/papers/:id', H((req, res, params) => {
   const p = fullPaper(params.id); need(p, '论文不存在', 404);
   const runs = q('SELECT * FROM runs WHERE paper_id=? ORDER BY created_at DESC LIMIT 5', p.id).map(runSummary);
-  const docRow = q1('SELECT doc FROM docs WHERE paper_id=?', p.id); const doc = J(docRow?.doc, null);
+  // 只取文档摘要字段（不读 pages/blocks 大数组再 JSON.parse，单篇 doc 最大 9.7MB，R8-P2-14）
+  const dr = q1(`SELECT json_extract(doc,'$.sections') sections, json_extract(doc,'$.figures') figures, json_extract(doc,'$.stats') stats,
+    json_extract(doc,'$.source') source, json_extract(doc,'$.meta') meta, json_extract(doc,'$.pdf') pdf FROM docs WHERE paper_id=?`, p.id);
+  const doc = dr ? { sections: J(dr.sections, []) || [], figures: (J(dr.figures, []) || []).map(f => ({ id: f.id, kind: f.kind, caption: f.caption, page: f.page, sectionTitle: f.sectionTitle })), stats: J(dr.stats, {}) || {}, source: dr.source, meta: J(dr.meta, null), pdf: J(dr.pdf, null) } : null;
   const edges = q('SELECT e.*, a.title ta, b.title tb, a.source sa, b.source sb FROM paper_edges e JOIN papers a ON a.id=e.a JOIN papers b ON b.id=e.b WHERE e.a=? OR e.b=?', p.id, p.id).map(e => ({ id: e.a === p.id ? e.b : e.a, title: e.a === p.id ? e.tb : e.ta, kind: e.kind, weight: e.weight, dir: e.a === p.id ? 'out' : 'in' }));
   const items = q('SELECT * FROM tracker_items WHERE paper_id=?', p.id).map(r => ({ ...r, payload: J(r.payload, {}) }));
-  return { paper: p, runs, doc: doc ? { sections: doc.sections, figures: doc.figures?.map(f => ({ id: f.id, kind: f.kind, caption: f.caption, page: f.page, sectionTitle: f.sectionTitle })), stats: doc.stats, source: doc.source, meta: doc.meta, pdf: doc.pdf } : null, edges, tracker: items[0] || null, related: relatedOf(p, 8) };
+  return { paper: p, runs, doc, edges, tracker: items[0] || null, related: relatedOf(p, 8) };
 }));
 function relatedOf(p, n = 8) {
     const out = []; const seen = new Set([p.id]);
@@ -136,7 +139,26 @@ router.put('/api/papers/:id', H(async (req, res, params) => { need(getPaper(para
 router.delete('/api/papers/:id', H((req, res, params) => { deletePaper(params.id); return { ok: true }; }));
 router.get('/api/papers/:id/pdf', H((req, res, params) => { const raw = q1('SELECT pdf_path FROM papers WHERE id=?', params.id); need(raw?.pdf_path && fs.existsSync(raw.pdf_path), '没有 PDF 文件', 404); res.writeHead(200, { 'Content-Type': 'application/pdf', 'Content-Length': fs.statSync(raw.pdf_path).size, 'Content-Disposition': 'inline' }); const rs = fs.createReadStream(raw.pdf_path); rs.on('error', () => res.destroy()); res.on('close', () => rs.destroy()); rs.pipe(res); return { __raw: true }; }));
 router.get('/api/papers/:id/tex', H((req, res, params) => { const raw = q1('SELECT tex_path, title FROM papers WHERE id=?', params.id); need(raw?.tex_path && fs.existsSync(raw.tex_path), '没有 TeX 源码包', 404); sendFile(res, raw.tex_path, (raw.title || 'source').replace(/[\\/:*?"<>|]+/g, '_') + '.tar.gz', 'application/gzip'); return { __raw: true }; }));
-router.get('/api/papers/:id/doc', H((req, res, params, query) => { const doc = J(q1('SELECT doc FROM docs WHERE paper_id=?', params.id)?.doc, null); need(doc, '尚未解析文档', 404); if (query.page) return { page: +query.page, text: doc.pages?.[+query.page - 1] || '' }; if (query.section) return { section: doc.sections.find(s => s.id === query.section), blocks: doc.blocks.filter(b => b.section === query.section) }; return { sections: doc.sections, figures: doc.figures, stats: doc.stats, source: doc.source, pages: doc.pages?.length }; }));
+router.get('/api/papers/:id/doc', H((req, res, params, query) => {
+  // 按需只取请求字段（SQLite JSON 路径/扫描），不再每次整段读 9.7MB doc 并在 JS 里 parse（R8-P2-14）
+  if (query.page) {
+    const idx = Math.max(0, Math.floor(+query.page) - 1);
+    const row = q1("SELECT json_type(doc,'$.pages') t, json_extract(doc, ?) v FROM docs WHERE paper_id=?", `$.pages[${idx}]`, params.id);
+    need(row?.t, '尚未解析文档', 404);
+    return { page: +query.page, text: row.v || '' };
+  }
+  if (query.section) {
+    const exists = q1('SELECT 1 x FROM docs WHERE paper_id=?', params.id); need(exists, '尚未解析文档', 404);
+    const secRaw = q1("SELECT json_extract(doc,'$.sections') s FROM docs WHERE paper_id=?", params.id)?.s;
+    const section = (J(secRaw, []) || []).find(s => s.id === query.section);
+    const blocks = q("SELECT json_extract(value,'$') b FROM docs, json_each(docs.doc,'$.blocks') WHERE docs.paper_id=? AND json_extract(value,'$.section')=?", params.id, query.section).map(r => J(r.b, null));
+    return { section, blocks };
+  }
+  const row = q1(`SELECT json_extract(doc,'$.sections') sections, json_extract(doc,'$.figures') figures, json_extract(doc,'$.stats') stats,
+    json_extract(doc,'$.source') source, json_array_length(doc,'$.pages') pages FROM docs WHERE paper_id=?`, params.id);
+  need(row && row.sections != null, '尚未解析文档', 404);
+  return { sections: J(row.sections, []) || [], figures: J(row.figures, []) || [], stats: J(row.stats, {}) || {}, source: row.source, pages: row.pages };
+}));
 router.get('/api/papers/:id/export', H((req, res, params, query) => { const p = fullPaper(params.id); need(p, '论文不存在', 404); const out = exportPaper(p, query.format || 'md'); sendBuffer(res, out.buf, out.mime, out.name, query.inline === 'md'); return { __raw: true }; }));
 // 导出文件落盘：文件名由作者/标题拼成（外部可控），必须 basename + 目录断言。
 // 实测 '文献精读_..\..\..\evil_2024_tag.md' 曾可写到 data/ 之外（台账 S-03）。
@@ -378,7 +400,12 @@ router.get('/api/agent/export', H((req, res, params, query) => { const items = q
 // ---------- 追踪器 ----------
 router.get('/api/tracker/overview', H(() => tracker.trackerOverview()));
 router.get('/api/tracker/events', H((req, res) => { sseInit(res, 'tracker'); return { __raw: true }; }));
-router.post('/api/tracker/scan', H(() => tracker.runScan({ manual: true })));
+// 长任务路由后台化（R8-P2-17）：立即返回 started，前端/SSE 靠 overview 轮询与 SSE 感知状态；避免 HTTP 请求挂到扫描结束
+// （scan 在扫描进行中重复触发时 runScan 自身单飞返回 skipped）。
+router.post('/api/tracker/scan', H(() => {
+  tracker.runScan({ manual: true }).catch(e => console.error('[tracker] scan', e.message));
+  return { started: true, state: tracker.trackerState() };
+}));
 router.post('/api/tracker/backfill', H(async (req) => { tracker.runBackfill(await parseRequest(req)).catch(() => {}); return { started: true, state: tracker.trackerState() }; }));
 router.get('/api/tracker/items', H((req, res, params, query) => {
   const where = ['1=1']; const p = [];
@@ -401,7 +428,12 @@ router.post('/api/tracker/judge', H(async (req) => { const b = await parseReques
 router.post('/api/tracker/rescore', H(() => tracker.rescoreLevels()));
 // 集合仓库（AI 攻克开放难题）：GET = 总览 + 列表；POST = 立即重扫
 router.get('/api/tracker/hubs', H((req, res, params, query) => ({ ...hub.hubOverview(), ...hub.listHubItems(query) })));
-router.post('/api/tracker/hubs/scan', H(async (req) => { const b = await parseRequest(req); const r = await hub.scanHubs({ ids: b?.ids }); tracker.invalidateOverview(); return r; }));
+router.post('/api/tracker/hubs/scan', H(async (req) => {
+  const b = (await parseRequest(req)) || {};
+  hub.scanHubs({ ids: b.ids }).then(() => { tracker.invalidateOverview(); emit('tracker', 'state', tracker.trackerState()); })
+    .catch(e => { console.error('[tracker] hubs scan', e.message); try { emit('tracker', 'error', { msg: e.message }); } catch {} });
+  return { started: true, scanning: true };
+}));
 const scanEventsSafe = async (b) => events.scanArxivAiMention({ since: b.since || undefined, until: b.until || undefined });
 // 事件台账：以「事件」为单位跟踪 AI 攻克开放难题（定位 → 核查 → 关联）
 router.get('/api/tracker/event-ledger', H((req, res, params, query) => events.listEvents(query)));
@@ -411,7 +443,12 @@ router.post('/api/tracker/events', H(async (req) => events.saveEvent(await parse
 router.put('/api/tracker/events/:id', H(async (req, res, params) => events.saveEvent({ id: params.id, ...(await parseRequest(req)) })));
 router.delete('/api/tracker/events/:id', H((req, res, params) => { events.deleteEvent(params.id); return { ok: true }; }));
 router.post('/api/tracker/events/:id/verify', H((req, res, params) => events.verifyTask(params.id)));
-router.post('/api/tracker/events/scan', H(async (req) => { const b = await parseRequest(req); return scanEventsSafe(b || {}); }));
+router.post('/api/tracker/events/scan', H(async (req) => {
+  const b = (await parseRequest(req)) || {};
+  scanEventsSafe(b).then(() => { tracker.invalidateOverview(); emit('tracker', 'scan', { source: 'events-scan' }); })
+    .catch(e => { console.error('[tracker] events scan', e.message); try { emit('tracker', 'error', { msg: e.message }); } catch {} });
+  return { started: true };
+}));
 router.post('/api/tracker/deep-read', H(async (req) => { const b = await parseRequest(req); const force = b.force === 'model' || b.force === 'agent' ? b.force : undefined; const out = []; for (const id of b.ids || []) { try { out.push({ id, ...startRun(id, { trigger: 'tracker-manual', force }) }); } catch (e) { out.push({ id, error: e.message }); } } tracker.invalidateOverview(); return { started: out }; }));
 // 速读队列：手动触发一轮（每日自动由调度器 tick 调用 pumpDigest；此处用于排障与立即补批）
 router.post('/api/tracker/digest', H(async () => { const r = await tracker.pumpDigest(); tracker.invalidateOverview(); return r; }));
@@ -540,10 +577,15 @@ function runBackupWorker(outFile) {
     child.on('exit', (code) => { if (code === 0) resolve(); else reject(new Error(`备份打包失败（exit ${code}）：${err.trim().slice(-600)}`)); });
   });
 }
+let backupInFlight = false;
 router.get('/api/backup', H(async (req, res) => {
+  if (backupInFlight) throw new HttpError(409, '已有备份任务在进行中，请稍后重试');
+  backupInFlight = true;
   const name = `paperflow-backup-${now().slice(0, 10)}.zip`;
   const tmp = path.join(DATA_DIR, 'backups', `.backup-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.zip`);
-  const cleanup = () => { try { fs.unlinkSync(tmp); } catch {} };
+  let released = false;
+  const release = () => { if (!released) { released = true; backupInFlight = false; } };
+  const cleanup = () => { try { fs.unlinkSync(tmp); } catch {} release(); };
   try {
     await runBackupWorker(tmp);
     const st = fs.statSync(tmp);

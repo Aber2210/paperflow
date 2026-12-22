@@ -50,8 +50,10 @@ const RunGroup = React.memo(function RunGroup({ k, label, list, total, open, onT
 
 export default function Pipeline() {
   const { toast, refreshBoot } = useApp();
-  // 10s 轮询（原 6s）；接口已改批量轻量摘要（节点只回 key/title/status/model，不含 input/output/log）
-  const d = usePoll('/api/runs?limit=200', 10000);
+  // 首屏窗口化（R8-P2-13）：默认只取最近 60 条（~140KB），需要更多时「加载更多」扩到最多 200 条；
+  // 接口已改批量轻量摘要（节点只回 key/title/status/model，不含 input/output/log）
+  const [limit, setLimit] = useState(60);
+  const d = usePoll('/api/runs?limit=' + limit, 10000, [limit]);
   const [f, setF] = useState({ status: '', lane: '', origin: '' });
   const [openMap, setOpenMap] = useState(loadOpen);
   useEffect(() => { try { localStorage.setItem(OPEN_KEY, JSON.stringify(openMap)); } catch {} }, [openMap]);
@@ -92,7 +94,8 @@ export default function Pipeline() {
       <Select value={f.status} onChange={e => setF({ ...f, status: e.target.value })}><option value="">全部状态</option>{GROUPS.map(([k, l]) => <option key={k} value={k}>{l}</option>)}</Select>
       <Select value={f.lane} onChange={e => setF({ ...f, lane: e.target.value })}><option value="">全部通道</option><option value="direct">直连 · provider 队列</option><option value="normal">普通 · 按路由</option></Select>
       <Select value={f.origin} onChange={e => setF({ ...f, origin: e.target.value })}><option value="">全部来源</option>{Object.entries(ORIGINS).map(([k, o]) => <option key={k} value={k}>{o.label}</option>)}</Select>
-      <span className="muted small">共 {shown.length} 条运行（列表仅展示最近 200 条；各状态全库总数见分组标题） · 点击各状态标题可折叠 / 展开</span>
+      <span className="muted small">共 {shown.length} 条运行（列表仅展示最近 {limit} 条；各状态全库总数见分组标题） · 点击各状态标题可折叠 / 展开</span>
+      {limit < 200 && runs.length >= limit && <Btn sm onClick={() => setLimit(l => Math.min(200, l + 60))}>加载更多（{limit}/200）</Btn>}
     </div>
 
     {d.loading && !d.data ? <div className="mt"><Spin>加载中…</Spin></div> : !shown.length ? <div className="mt"><Empty icon="🧭">没有符合条件的运行</Empty></div> :

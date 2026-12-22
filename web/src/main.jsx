@@ -1,7 +1,6 @@
 // PaperFlow 前端入口：应用外壳（侧栏 + 路由 + 全局状态）
 import React, { useEffect, useState, Component, useCallback, useMemo, lazy, Suspense } from 'react';
 import { createRoot } from 'react-dom/client';
-import '@xyflow/react/dist/style.css';
 import './styles.css';
 import { usePoll } from './api.js';
 import { AppCtx, nav, useRoute } from './app.jsx';
@@ -11,13 +10,14 @@ import Library from './pages/Library.jsx';
 import Search from './pages/Search.jsx';
 import Pipeline from './pages/Pipeline.jsx';
 import Paper from './pages/Paper.jsx';
-import Workflow from './pages/Workflow.jsx';
 import Tracker from './pages/Tracker.jsx';
 import Settings from './pages/Settings.jsx';
 import Exports from './pages/Exports.jsx';
 import ImportModal from './pages/blocks/ImportModal.jsx';
-// 图谱页与 d3-force 拆成独立 chunk，按需加载（首屏主包不包含 ~100KB 的力导向代码）
+// 图谱页（d3-force）与运行详情（React Flow / @xyflow）拆成独立 chunk，按需加载：
+// 首屏主包不再包含 pdfjs、@xyflow/react 与对应样式（R8-P1-09）
 const Graph = lazy(() => import('./pages/Graph.jsx'));
+const Workflow = lazy(() => import('./pages/Workflow.jsx'));
 
 class Boundary extends Component {
   constructor(p) { super(p); this.state = { e: null }; }
@@ -53,7 +53,7 @@ function Shell() {
     if (a === 'search') return <Search />;
     if (a === 'pipeline') return <Pipeline />;
     // 任务无 run_id（如事件核查任务 run_id=null）时不应跳到 /run/null（台账 BL-34 F-7）
-    if (a === 'run') return id && id !== 'null' && id !== 'undefined' ? <Workflow id={id} /> : <div className="empty">运行不存在</div>;
+    if (a === 'run') return id && id !== 'null' && id !== 'undefined' ? <Suspense fallback={<div className="empty"><Spin>加载工作流画布…</Spin></div>}><Workflow id={id} /></Suspense> : <div className="empty">运行不存在</div>;
     if (a === 'tracker') return <Tracker />;
     if (a === 'graph') return <Suspense fallback={<div className="empty"><Spin>加载关系图谱…</Spin></div>}><Graph /></Suspense>;
     if (a === 'exports') return <Exports />;

@@ -73,7 +73,8 @@ export async function httpCall(method, path, body) {
   return data;
 }
 
-const asText = (data) => typeof data === 'string' ? data : JSON.stringify(data, null, 2);
+// 不再二次缩进 stringify（大导出 JSON 会被放大 1.3–2 倍并占用大量内存，R8-P3）；MCP 客户端不依赖缩进
+const asText = (data) => typeof data === 'string' ? data : JSON.stringify(data);
 
 export async function callTool(name, args = {}, call = httpCall) {
   const a = args && typeof args === 'object' ? args : {};

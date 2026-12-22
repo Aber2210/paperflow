@@ -1,12 +1,22 @@
 // 全库备份（manifest v2）：一致的 SQLite 快照 + 全部业务表 JSON（凭据脱敏）+ PDF/TeX 附件 + 恢复说明/脚本。
-// 之前 backupZip 固定列 18 张表（漏 briefs / paper_identifiers / tracker_events）、不含数据库文件、
-// providers.api_key 与 settings 里的 token 明文入包、同步压缩阻塞事件循环（台账 F-02 / F-14 / F-19）。
+// R8-P1-07：
+//   · 本模块与 backup-worker.mjs 不再 import db.mjs（避免 worker 启动时跑建目录/DDL/迁移/写 .gitkeep 与 4 组 PRAGMA）；
+//     直接以只读连接打开数据库文件（先查存在性，绝不新建空库），显式 busy_timeout=15000；
+//   · 每张表的 JSON 用 StatementSync.iterate() 逐行序列化写入 deflate 流并同时计数，不再 `.all()` 整表入内存，
+//     manifest.table_counts 直接用遍历计数，省掉每表一次 COUNT(*) 全表扫描；
+//   · 先写表 JSON 再写 manifest（zip 条目顺序对恢复无影响，测试按文件名取条目）；
+//   · 快照仅脱敏后 VACUUM 一次（清除空闲页里的凭据残留），不再二次压缩整库。
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { Zip, ZipDeflate, ZipPassThrough, strToU8 } from 'fflate';
-import { db, q } from '../db.mjs';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const ROOT = path.resolve(__dirname, '..', '..');
+const DATA_DIR = process.env.PAPERFLOW_DATA || path.join(ROOT, 'data');
+const DB_FILE = path.join(DATA_DIR, 'paperflow.sqlite');
 
 export const BACKUP_VERSION = 2;
 export const REDACTED = '__REDACTED__';
@@ -16,6 +26,8 @@ const SECRET_SETTING_RE = /(token|secret|password|key)$/i;
 const SECRET_FIELD_RE = /(key|token|secret|password)$/i;
 const SECRET_HEADER_RE = /^(authorization|proxy-authorization|cookie|set-cookie|x-auth-token|x-access-token)$/i;
 const isSecretKey = (k) => SECRET_FIELD_RE.test(String(k)) || SECRET_HEADER_RE.test(String(k));
+const quoteId = (t) => '"' + String(t).replace(/"/g, '""') + '"';
+const BUSINESS_TABLES_SQL = "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE 'papers_fts%' ORDER BY name";
 
 // 递归脱敏任意深度的对象/数组（不修改入参）：覆盖 providers.extra.headers.Authorization、extra.nested.api_key 等形状
 export function redactExtraValue(v) {
@@ -34,9 +46,18 @@ export function redactExtraValue(v) {
   return { value: walk(v, 0), hit };
 }
 
+// 轻量只读连接：不触发任何 DDL/PRAGMA 写入，只设 busy_timeout（等待在线库的写锁/长读事务）。
+function openLight(file, { readOnly = true } = {}) {
+  const conn = new DatabaseSync(file, { readOnly });
+  try { conn.exec('PRAGMA busy_timeout = 15000;'); } catch { /* 只读库异常时保留默认 */ }
+  return conn;
+}
+
 // 业务表清单从 sqlite_master 动态取，避免再次漏表（排除 SQLite 内部表与 FTS 影子表）。
 export function businessTables() {
-  return q("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE 'papers_fts%' ORDER BY name").map(r => r.name);
+  const conn = openLight(DB_FILE);
+  try { return conn.prepare(BUSINESS_TABLES_SQL).all().map(r => r.name); }
+  finally { conn.close(); }
 }
 
 // JSON 副本脱敏：保持行数不变（对账用），只把凭据值替换为占位符。
@@ -63,13 +84,33 @@ function redactRow(table, row) {
 // 之后再对快照清空凭据并 VACUUM（清除空闲页残留），不触碰在线库。
 // 这样并发写入时 manifest / JSON / 快照三者仍来自同一时间点（台账 N-05）。
 function openSnapshot(dir) {
+  if (!fs.existsSync(DB_FILE)) throw new Error(`数据库文件不存在：${DB_FILE}`);
   const file = path.join(dir, `snap-${process.pid}-${Date.now()}.sqlite`);
-  db.exec(`VACUUM INTO '${file.replace(/'/g, "''")}'`);
+  const target = `VACUUM INTO '${file.replace(/'/g, "''")}'`;
+  let conn = null, rw = false;
+  const openAndPrep = (readOnly) => {
+    conn = openLight(DB_FILE, { readOnly });
+    rw = !readOnly;
+    // 大库逐页拷贝：给连接同样的大页缓存 / mmap，减少 random read（不改库文件）
+    try { conn.exec('PRAGMA cache_size = -65536; PRAGMA mmap_size = 536870912; PRAGMA temp_store = MEMORY;'); } catch {}
+  };
+  try {
+    try { openAndPrep(true); }
+    catch (e) { if (rw) throw e; try { conn?.close(); } catch {} openAndPrep(false); }
+    try { conn.exec(target); }
+    catch (e) {
+      // 某些文件系统/权限下只读连接无法创建 -shm（WAL 在线库）：退回读写连接（仍不执行任何 DDL）
+      if (!rw) { try { conn.close(); } catch {} conn = null; openAndPrep(false); conn.exec(target); }
+      else throw e;
+    }
+  } finally { try { conn?.close(); } catch {} }
   return { file, sdb: new DatabaseSync(file) };
 }
 // 对快照脱敏并关闭：providers.api_key 置空、extra 递归脱敏（含敏感请求头）、settings 凭据键删除，最后 VACUUM 清残留
 function scrubSnapshot(sdb) {
   try {
+    // 快照是私有临时文件，无需持久化：关同步 + 内存临时页，VACUUM 重写从数秒降到百毫秒级（R8-2）
+    try { sdb.exec('PRAGMA temp_store = MEMORY; PRAGMA synchronous = OFF; PRAGMA cache_size = -65536;'); } catch {}
     const names = new Set(sdb.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map(r => r.name));
     if (names.has('providers')) {
       sdb.exec("UPDATE providers SET api_key=''");
@@ -134,7 +175,7 @@ function collectAttachments(sdb) {
   const rows = hasPapers ? sdb.prepare('SELECT id, pdf_path, tex_path FROM papers WHERE pdf_path IS NOT NULL OR tex_path IS NOT NULL').all() : [];
   for (const p of rows) {
     const id = String(p.id).replace(/[^A-Za-z0-9_.-]/g, '_');
-    for (const [col, name] of [[ 'pdf_path', `pdfs/${id}.pdf` ], [ 'tex_path', `pdfs/${id}.src` ]]) {
+    for (const [col, name] of [['pdf_path', `pdfs/${id}.pdf`], ['tex_path', `pdfs/${id}.src`]]) {
       const src = p[col];
       if (!src || seen.has(name)) continue;
       // 附件文件已丢失时不静默跳过：记入 manifest.missing_files，让恢复方知道包不完整（台账 70e40f / BL-26）
@@ -169,9 +210,37 @@ function buildArchive(write, snapPath, sdb) {
     } finally { fs.closeSync(fd); }
   };
 
-  const tables = sdb.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE 'papers_fts%' ORDER BY name").all().map(r => r.name);
-  const counts = Object.fromEntries(tables.map(t => [t, Number(sdb.prepare(`SELECT COUNT(*) c FROM "${t.replace(/"/g, '""')}"`).get()?.c || 0)]));
+  const tables = sdb.prepare(BUSINESS_TABLES_SQL).all().map(r => r.name);
+  const counts = Object.fromEntries(tables.map(t => [t, 0]));
   const { files: attachments, missing } = collectAttachments(sdb);
+  addStr(deflated('RESTORE.md'), RESTORE_MD);
+  addStr(deflated('restore.mjs'), RESTORE_SCRIPT);
+  // 表 JSON 从快照库逐行流式写出并同时计数（R8-P1-07）：不再 `.all()` 整表入内存，也省掉单独的 COUNT(*) 全表扫描
+  for (const t of tables) {
+    const f = deflated(`tables/${t}.json`);
+    let n = 0;
+    f.push(strToU8('['), false);
+    const st = sdb.prepare(`SELECT * FROM ${quoteId(t)}`);
+    if (typeof st.iterate === 'function') {
+      for (const row of st.iterate()) {
+        f.push(strToU8((n ? ',' : '') + JSON.stringify(redactRow(t, row))), false);
+        n++;
+      }
+    } else {
+      // 旧 Node 无 iterate：按 rowid 分页读取（无 rowid 的虚拟表/例外回退整表）
+      const PAGE = 200;
+      let off = 0;
+      for (;;) {
+        const rows = sdb.prepare(`SELECT * FROM ${quoteId(t)} LIMIT ? OFFSET ?`).all(PAGE, off);
+        if (!rows.length) break;
+        for (const row of rows) { f.push(strToU8((n ? ',' : '') + JSON.stringify(redactRow(t, row))), false); n++; }
+        if (rows.length < PAGE) break;
+        off += PAGE;
+      }
+    }
+    f.push(strToU8(']'), true);
+    counts[t] = n;
+  }
   const manifest = {
     app: 'paperflow', version: BACKUP_VERSION, exported_at: new Date().toISOString(),
     database: 'paperflow.sqlite', tables, table_counts: counts,
@@ -181,16 +250,6 @@ function buildArchive(write, snapPath, sdb) {
     restore: '解压到 data/ 目录后重启服务即可恢复数据库与附件；凭据已脱敏需重新填写；若附件路径变化，在解压目录运行 node restore.mjs 修正路径（详见 RESTORE.md）。',
   };
   addStr(deflated('manifest.json'), JSON.stringify(manifest, null, 2));
-  addStr(deflated('RESTORE.md'), RESTORE_MD);
-  addStr(deflated('restore.mjs'), RESTORE_SCRIPT);
-  // 表 JSON 从快照库读取（与 manifest 计数、sqlite 快照同一时间点）；读完后才清空快照内凭据并写入包内
-  for (const t of tables) {
-    const rows = sdb.prepare(`SELECT * FROM "${t.replace(/"/g, '""')}"`).all();
-    const f = deflated(`tables/${t}.json`);
-    f.push(strToU8('['), false);
-    rows.forEach((row, i) => f.push(strToU8((i ? ',' : '') + JSON.stringify(redactRow(t, row))), false));
-    f.push(strToU8(']'), true);
-  }
   for (const a of attachments) addFile(a.path, a.source);
   scrubSnapshot(sdb);
   addFile('paperflow.sqlite', snapPath);
@@ -203,9 +262,13 @@ export function backupToFile(outFile) {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'paperflow-backup-'));
   const { file: snap, sdb } = openSnapshot(tmpDir);
   try {
+    fs.mkdirSync(path.dirname(outFile), { recursive: true });
     const fd = fs.openSync(outFile, 'w');
     try { buildArchive((chunk) => fs.writeSync(fd, chunk), snap, sdb); }
     finally { fs.closeSync(fd); }
+  } catch (e) {
+    try { fs.unlinkSync(outFile); } catch {}
+    throw e;
   } finally { try { sdb.close(); } catch { /* scrubSnapshot 已关闭 */ } fs.rmSync(tmpDir, { recursive: true, force: true }); }
 }
 

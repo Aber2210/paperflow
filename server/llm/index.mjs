@@ -70,20 +70,24 @@ export function chainFor(stepTier) {
 // 路由口径（2026-12-17 用户指示）：只有在定时任务或 Agent（含其派发的 subagent）正在运行时才进 Agent 模式，
 // 其余时间走外部 provider（模型模式）。Agent 侧通过 POST /api/agent/presence（或 agent-bridge 任一命令）续约；
 // 默认租约 15 分钟（每次续约延到 now+ttl），过期即自动回落 provider 模式。手动「交还模型」可调 /api/agent/handover。
-const PRESENCE_KEY = 'agent.presenceUntil';
+// R8-P2-16：三条 settings 合并为单键 `agent.presence`（JSON），每次 claim/submit 只写一行；读取兼容旧三键。
+const PRESENCE_KEY = 'agent.presence';
 export function touchAgentPresence({ ttlSec = 900, source = '' } = {}) {
   const ttl = Math.max(30, Math.min(6 * 3600, +ttlSec || 900));
   const until = new Date(Date.now() + ttl * 1000).toISOString();
-  setSetting(PRESENCE_KEY, until); setSetting('agent.presenceAt', now());
-  if (source) setSetting('agent.presenceSource', String(source).slice(0, 80));
-  return { active: true, until, ttlSec: ttl, source: source || getSetting('agent.presenceSource', null) };
+  const prev = agentPresence();
+  const src = source ? String(source).slice(0, 80) : (prev.source || null);
+  setSetting(PRESENCE_KEY, { until, at: now(), source: src });
+  return { active: true, until, ttlSec: ttl, source: src };
 }
 export function agentPresence() {
-  const until = getSetting(PRESENCE_KEY, null); const at = getSetting('agent.presenceAt', null);
+  const p = getSetting(PRESENCE_KEY, null);
+  if (p && typeof p === 'object') return { active: !!p.until && new Date(p.until).getTime() > Date.now(), until: p.until || null, at: p.at || null, source: p.source || null };
+  const until = getSetting('agent.presenceUntil', null); const at = getSetting('agent.presenceAt', null);
   return { active: !!until && new Date(until).getTime() > Date.now(), until, at, source: getSetting('agent.presenceSource', null) };
 }
 export const agentPresenceActive = () => agentPresence().active;
-export function clearAgentPresence() { setSetting(PRESENCE_KEY, null); return agentPresence(); }   // 手动结束 Agent 会话（立即回落 provider 模式）
+export function clearAgentPresence() { setSetting(PRESENCE_KEY, { until: null, at: null, source: null }); return agentPresence(); }   // 手动结束 Agent 会话（立即回落 provider 模式）
 
 export function mode() {
   // 默认处理通道（与 routeFor('tracker') 一致）：默认 Agent；仅在显式允许自动任务走 provider
@@ -156,11 +160,22 @@ export function parseJson(text) {
 // 价格表与日/月上限存在 settings（llm.pricing / llm.dailyBudgetUsd / llm.monthlyBudgetUsd）；
 // 上限为 0 表示不限。llmCall 在真正发起任何模型调用前检查，达到上限直接抛错（budget 字段带状态）。
 export function pricingNow() { return normalizePricing(getSetting('llm.pricing', null)); }
+let _budgetCache = null;
 export function budgetStatus() {
   const today = new Date().toISOString().slice(0, 10); const month = today.slice(0, 7);
-  const daily = q1('SELECT COALESCE(SUM(cost),0) c FROM llm_calls WHERE substr(ts,1,10)=?', today)?.c || 0;
-  const monthly = q1('SELECT COALESCE(SUM(cost),0) c FROM llm_calls WHERE substr(ts,1,7)=?', month)?.c || 0;
   const dailyLimit = +getSetting('llm.dailyBudgetUsd', 0) || 0; const monthlyLimit = +getSetting('llm.monthlyBudgetUsd', 0) || 0;
+  // 轻量 memo（R8-P3）：按 (today, month, 调用行数, 最大自增 id) 判定账本是否变化；
+  // 无新调用时跳过两次 SUM（44k 行聚合），有新写入（包括外部连接 raw INSERT）立即重算。
+  const chkRow = q1('SELECT COUNT(*) c, COALESCE(MAX(id),0) m FROM llm_calls');
+  let sums;
+  if (_budgetCache && _budgetCache.today === today && _budgetCache.month === month && _budgetCache.c === chkRow.c && _budgetCache.m === chkRow.m) sums = _budgetCache.sums;
+  else {
+    const daily = q1('SELECT COALESCE(SUM(cost),0) c FROM llm_calls WHERE substr(ts,1,10)=?', today)?.c || 0;
+    const monthly = q1('SELECT COALESCE(SUM(cost),0) c FROM llm_calls WHERE substr(ts,1,7)=?', month)?.c || 0;
+    sums = { daily, monthly };
+    _budgetCache = { today, month, c: chkRow.c, m: chkRow.m, sums };
+  }
+  const daily = sums.daily, monthly = sums.monthly;
   const chk = budgetCheck({ dailyCost: daily, monthlyCost: monthly, dailyLimit, monthlyLimit });
   return { today, month, dailyCostUsd: +daily.toFixed(6), monthlyCostUsd: +monthly.toFixed(6), dailyLimitUsd: dailyLimit, monthlyLimitUsd: monthlyLimit, blocked: chk.blocked, reason: chk.reason };
 }
@@ -183,7 +198,7 @@ const cancelledErr = () => Object.assign(new Error('运行已取消'), { cancell
  * 统一 LLM 调用。items 经上下文编译器按各模型窗口装配；userTpl 中的 {{INPUT}} 被替换。
  * 全链路失败抛错（由调用方决定是否转 Agent）。
  */
-export async function llmCall({ runId, nodeKey, tier, system, userTpl, items, json = true, maxTokens = 2400, temperature = 0.3, onDelta, timeout, schema = null, generation }) {
+export async function llmCall({ runId, nodeKey, tier, system, userTpl, items, json = true, maxTokens = 2400, temperature = 0.3, onDelta, timeout, schema = null, generation, signal }) {
   // 假模型通道：settings.llm.fake 打开时直接返回构造好的结果，不联网、不计额度。
   // 用途：离线跑通 18 节点、复现「模型漏字段」等异常路径，而不消耗每日额度（台账 T-04）。
   const fakeMode = fakeModeOf(getSetting('llm.fake', false));
@@ -199,20 +214,23 @@ export async function llmCall({ runId, nodeKey, tier, system, userTpl, items, js
   const budget = budgetStatus();
   if (budget.blocked) { const be = new Error('预算熔断：' + budget.reason + '（可在设置 → 成本预算调整上限或设为 0 关闭）'); be.budget = budget; throw be; }
   const chain = chainFor(tier); const errors = [];
+  const compiledCache = new Map(); // 同一组 items/窗口在降级链多模型间复用编译结果（R8-P2-02）
   // 每个模型允许的原地重试次数（0 关闭）；默认 1 次
   const gatewayRetry = Math.max(0, Math.min(2, Number(getSetting('llm.gatewayRetry', 1)) || 0));
   for (const { provider, model } of chain) {
     if (!runAlive(runId, generation)) throw cancelledErr();
     const window = model.context_window || 128000;
-    const compiled = compile(items, window - maxTokens - window * 0.1);
+    const compileKey = `${Math.max(1500, Math.floor(window - maxTokens - window * 0.1))}`;
+    let compiled = compiledCache.get(compileKey);
+    if (!compiled) { compiled = compile(items, window - maxTokens - window * 0.1); compiledCache.set(compileKey, compiled); }
     if (process.env.PAPERFLOW_DEBUG) console.error(`[llm] ${nodeKey} tier=${tier} model=${model.id} items=${items?.length ?? 'undefined'} window=${window} budget=${compiled.ledger.budget} ctxChars=${compiled.text.length} dropped=${compiled.ledger.dropped.length}`);
     // 必须用函数形式替换：正文（尤其 TeX）里的 $` $' $& $1 会被当作替换模式，篡改送入模型的原文
     const user = userTpl.replace(/\{\{INPUT\}\}/g, () => compiled.text);
     if (process.env.PAPERFLOW_DEBUG) console.error(`[llm]   → system=${system?.length ?? 0} user=${user.length} chars`);
     // 「一次请求 + JSON 解析」封成 attempt，便于对网关瞬时错误原地重试（见 TRANSIENT_RE 注释）
     const attempt = async () => {
-      if (!runAlive(runId, generation)) throw cancelledErr();
-      const r = await chat(provider, model.id, { system, user, json, maxTokens, temperature, onDelta, timeout });
+      if (!runAlive(runId, generation) || signal?.aborted) throw cancelledErr();
+      const r = await chat(provider, model.id, { system, user, json, maxTokens, temperature, onDelta, timeout, signal });
       let data = null;
       if (json) { data = parseJson(r.text); if (!data || typeof data !== 'object') { const s = String(r.text || ''); throw new Error(`输出不是合法 JSON（${s.length} 字符，尾部：${s.slice(-80).replace(/\s+/g, ' ')}）`); } }
       return { r, data };
@@ -297,8 +315,10 @@ export function validateResult(text, schema) {
 export function createAgentTask({ runId, paperId, nodeKey, title, system, contextText, schema }) {
   const id = uid('at_');
   const instruction = renderInstruction({ title, paperTitle: q1('SELECT title FROM papers WHERE id=?', paperId)?.title, nodeKey, system, contextText, schema });
+  // context 只存 system（输入材料已完整包含在 instruction 里）：此前 instruction + context 双份存 contextText，
+  // agent_tasks 单条最大 ~190KB×2、全表 191MB（R8-P2-09）
   run('INSERT INTO agent_tasks(id,run_id,paper_id,node_key,title,instruction,context,schema,est_tokens,status,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)',
-    id, runId, paperId, nodeKey, title, instruction, S({ system, contextText }), S(schema), tok(instruction), 'pending', now());
+    id, runId, paperId, nodeKey, title, instruction, S({ system }), S(schema), tok(instruction), 'pending', now());
   return id;
 }
 
@@ -332,12 +352,15 @@ export function claimNextAgentTask({ paperIds, agent } = {}) {
   return { ...row, schema: J(row.schema), redispatched: !!pick.old };
 }
 export async function waitAgentTask(id, shouldAbort) {
-  while (true) {
+  let interval = 1500;
+  for (let i = 0; ; i++) {
     if (shouldAbort?.()) throw new Error('运行已取消');
     const t = q1('SELECT status, result FROM agent_tasks WHERE id=?', id);
     // 必须在错误信息里带上原始状态：引擎靠 /handed_over/ 识别「交还模型重试」，
     // 早先这里只抛「Agent 任务已结束」，导致交接后运行被直接判失败（2026-12-12 修）。
     if (t && t.status !== 'pending') { if (t.status !== 'done') throw new Error(`Agent 任务已${t.status === 'cancelled' ? '取消' : '结束'}（${t.status}）`); return J(t.result, {}); }
-    await sleep(1500);
+    // 长时间等待时逐步退避（前 15s 保持 1.5s 以便快速接手，之后降到最多 5s），减少空轮询（R8-P3）
+    if (i >= 10) interval = Math.min(5000, interval + 500);
+    await sleep(interval);
   }
 }

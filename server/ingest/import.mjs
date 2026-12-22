@@ -3,7 +3,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fetchBuffer, UA, HttpError } from '../http.mjs';
-import { q, q1, run, now, uid, S, J, DATA_DIR, ftsSync, PAPER_COLS, rowToPaper, getSetting } from '../db.mjs';
+import { q, q1, run, now, uid, S, J, DATA_DIR, tx, PAPER_COLS, rowToPaper, getSetting } from '../db.mjs';
 import { unpackSource, texToDocument } from './tex.mjs';
 
 const dec = (s) => String(s || '').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&#x27;/g, "'");
@@ -79,38 +79,68 @@ export function findExisting({ arxiv_id, doi, title }) {
   if (arxiv_id) { const p = q1(`SELECT ${PAPER_COLS} FROM papers WHERE arxiv_id=? COLLATE NOCASE LIMIT 1`, arxiv_id); if (p) return rowToPaper(p); }
   if (doi) { const p = q1(`SELECT ${PAPER_COLS} FROM papers WHERE doi=? COLLATE NOCASE LIMIT 1`, doi); if (p) return rowToPaper(p); }
   if (title) {
-    // 标题查重：缓存每篇论文的归一化标题（否则每条候选都要把全库标题重新归一化一遍，库越大越慢）
+    // 标题查重：维护「归一化标题 → id」映射（替代每次全表扫标题重新归一化）；命中后再按 DB 当前标题复核，
+    // 避免 raw UPDATE 导致的陈旧映射误判（R8-P2-12）
     const nt = normTitle(title); if (nt.length > 20) {
-      titleCache.rows ||= q('SELECT id, title FROM papers WHERE length(title)>20');
-      for (const r of titleCache.rows) {
-        let n = titleCache.norm.get(r.title); if (n === undefined) { n = normTitle(r.title); titleCache.norm.set(r.title, n); }
-        if (n !== nt) continue;
-        const row = q1(`SELECT ${PAPER_COLS} FROM papers WHERE id=?`, r.id);
-        if (row) return rowToPaper(row);
-        titleCache.norm.delete(r.title);   // 论文已被删除：下一次重建缓存
+      const map = ensureTitleMap();
+      const id = map.get(nt);
+      if (id) {
+        const row = q1(`SELECT ${PAPER_COLS} FROM papers WHERE id=?`, id);
+        if (row && normTitle(row.title) === nt) return rowToPaper(row);
+        map.delete(nt);
       }
     }
   }
   return null;
 }
-const titleCache = { rows: null, norm: new Map() };
+const titleCache = { map: null };
+function ensureTitleMap() {
+  if (titleCache.map) return titleCache.map;
+  const m = new Map();
+  for (const r of q('SELECT id, title FROM papers WHERE length(title)>20')) {
+    const n = normTitle(r.title);
+    if (n.length > 20 && !m.has(n)) m.set(n, r.id);
+  }
+  titleCache.map = m; return m;
+}
+function titleCacheSet(title, id) { if (!titleCache.map || !title || String(title).length <= 20) return; const n = normTitle(title); if (n.length > 20) titleCache.map.set(n, id); }
+function titleCacheDelete(title, id) { if (!titleCache.map || !title) return; const n = normTitle(title); if (titleCache.map.get(n) === id) titleCache.map.delete(n); }
+
+// 文件写入异步化（R8-P2-11）：createPaper 保持同步返回（大量调用方/单测依赖返回值），但大 Buffer 落盘走 fs.promises.writeFile，
+// 由异步导入入口 await flushPaperWrites(paper.id) 确保响应返回前文件已落盘。
+const pendingWrites = new Map();
+function queueWrite(id, file, buf) {
+  const prev = pendingWrites.get(id) || Promise.resolve();
+  const next = prev.then(() => fs.promises.writeFile(file, buf));
+  pendingWrites.set(id, next);
+  next.catch(() => {});
+  return next;
+}
+export async function flushPaperWrites(id) { const p = pendingWrites.get(id); if (!p) return; pendingWrites.delete(id); await p; }
+// 小文件同步落盘保持同步调用契约（createPaper 立即返回后文件必须可见，例如单测/备份）；
+// 大文件（PDF/TeX 源码包）异步写盘，由异步导入入口 await flushPaperWrites 确保完成。
+const SYNC_WRITE_MAX = 256 * 1024;
+function writeOrQueue(id, file, buf) {
+  if (buf.length <= SYNC_WRITE_MAX) { fs.writeFileSync(file, buf); return; }
+  queueWrite(id, file, buf);
+}
 
 export function createPaper({ source = 'manual', import_type, url, title, title_zh, authors, year, doi, arxiv_id, venue, abstract, published_date, pdfBuffer, srcBuffer, collections, lab, field, meta, sources, tracker_status }) {
   const id = uid('p_'); const t = now();
   const pdfPath = path.join(DATA_DIR, 'pdfs', id + '.pdf');
-  if (pdfBuffer) fs.writeFileSync(pdfPath, pdfBuffer);
+  if (pdfBuffer) writeOrQueue(id, pdfPath, pdfBuffer);
   // 40MB 以上的源码包不落盘：此时 tex_path 必须为 NULL。原先无条件写入 srcPath，
   // 导致 tex_path 指向不存在的文件，ensurePaperFiles 每次都要重新尝试下载（台账 F-06）。
   const keepSrc = !!srcBuffer && srcBuffer.length < 40 * 1024 * 1024;
   const srcPath = keepSrc ? path.join(DATA_DIR, 'pdfs', id + '.src') : null;
-  if (keepSrc) fs.writeFileSync(srcPath, srcBuffer);
+  if (keepSrc) writeOrQueue(id, srcPath, srcBuffer);
   const cols = ['id', 'source', 'import_type', 'url', 'title', 'title_zh', 'authors', 'year', 'doi', 'arxiv_id', 'venue', 'abstract', 'pdf_path', 'tex_path', 'published_date', 'status', 'collections', 'tags', 'lab', 'field', 'meta', 'sources', 'tracker_status', 'created_at', 'updated_at'];
   run(`INSERT INTO papers(${cols.join(',')}) VALUES(${cols.map(() => '?').join(',')})`,
     id, source, import_type || null, url || null, title || null, title_zh || null, S(authors || []), year || null, doi || null, arxiv_id || null, venue || null, abstract || null,
     pdfBuffer ? pdfPath : null, keepSrc ? srcPath : null, published_date || null, 'new', S(collections || ['inbox']), S([]), lab || null, field || null, S(meta || {}), S(sources || ['manual']), tracker_status || null, t, t);
-  if (titleCache.rows && title && String(title).length > 20) titleCache.rows.push({ id, title });   // 标题查重缓存同步追加，避免每新建一篇就全量重建
+  titleCacheSet(title, id);   // 标题查重映射增量维护（不再每新建一篇全量重建）
   syncIdentifiers(id, meta);
-  ftsSync(id);
+  // papers_fts 由 db.mjs 的 papers_fts_ai 触发器按 rowid 同步（R8-P2-09），不再额外调用 ftsSync 双写
   return rowToPaper(q1(`SELECT ${PAPER_COLS} FROM papers WHERE id=?`, id));
 }
 
@@ -164,6 +194,7 @@ async function importOpenAlexWork(w, opts, srcUrl, knownDoi) {
     pdfBuffer: pdfBuf, ...(srcBuf ? { srcBuffer: srcBuf } : {}), collections: opts.collections || ['inbox'],
     meta: { openalex: w?.id, oa_url: pdfUrl, arxiv: ax?.id || null, tex: srcBuf ? 'arxiv-e-print' : null, topics: (w?.topics || []).slice(0, 3).map(t => t.display_name), referenced: w?.referenced_works || [], cited_by: w?.cited_by_count || 0, affiliations: (w?.authorships || []).flatMap(a => a.raw_affiliation_strings || []).slice(0, 20) },
   });
+  await flushPaperWrites(paper.id);
   return { paper, existing: false, noPdf: !pdfBuf, noTex: !srcBuf };
 }
 
@@ -187,6 +218,7 @@ export async function importLink(rawUrl, opts = {}) {
       pdfBuffer: pdf.buf, srcBuffer: srcBuf, collections: opts.collections || ['inbox'],
       meta: { arxiv_version: ax.version, categories: m.categories, comment: m.comment, updated: m.updated, import_url: url },
     });
+    await flushPaperWrites(paper.id);
     return { paper, existing: false };
   }
   // arXiv DOI（10.48550/arXiv.xxxx.xxxxx）：转走 arXiv 分支，避免落到直链下载 DOI 跳转页
@@ -213,6 +245,7 @@ export async function importLink(rawUrl, opts = {}) {
   if (!isPdf(r.buf)) throw new HttpError(502, '链接内容不是 PDF（暂不支持需要登录/代理的链接）');
   const title = opts.title || decodeURIComponent((url.split('/').pop() || 'PDF').replace(/\.pdf$/i, '')) || '未命名 PDF';
   const paper = createPaper({ import_type: 'url', url, title, authors: opts.authors || [], doi: opts.doi || null, pdfBuffer: r.buf, collections: opts.collections || ['inbox'] });
+  await flushPaperWrites(paper.id);
   return { paper, existing: false };
 }
 
@@ -228,14 +261,25 @@ export function reconstructAbstract(w) {
 // 无 DOI 的 PDF 按内容 hash 查重（台账 F-12）：同一份 PDF 二次上传返回已有论文，不再重复建档。
 // 先按文件大小过滤，再按文件 stat 缓存 sha256，避免每次上传都重算全库哈希。
 const sha256 = (buf) => crypto.createHash('sha256').update(buf).digest('hex');
-const pdfHashCache = new Map();
+const pdfStatCache = new Map(); // paperId -> { path, size, mtimeMs, hash, at }
+const PDF_STAT_TTL = 30000;
 function findExistingPdf(data) {
-  const h = sha256(data);
+  const h = sha256(data); const nowMs = Date.now();
   for (const r of q('SELECT id, pdf_path FROM papers WHERE pdf_path IS NOT NULL')) {
-    let st; try { st = fs.statSync(r.pdf_path); } catch { continue; }
-    if (st.size !== data.length) continue;
-    let c = pdfHashCache.get(r.pdf_path);
-    if (!c || c.size !== st.size || c.mtimeMs !== st.mtimeMs) { try { c = { size: st.size, mtimeMs: st.mtimeMs, hash: sha256(fs.readFileSync(r.pdf_path)) }; pdfHashCache.set(r.pdf_path, c); } catch { continue; } }
+    let c = pdfStatCache.get(r.id);
+    if (!c || c.path !== r.pdf_path || nowMs - c.at > PDF_STAT_TTL) {
+      let st; try { st = fs.statSync(r.pdf_path); } catch { pdfStatCache.delete(r.id); continue; }
+      if (c && c.path === r.pdf_path && c.size === st.size && c.mtimeMs === st.mtimeMs) c.at = nowMs;
+      else { c = { path: r.pdf_path, size: st.size, mtimeMs: st.mtimeMs, hash: null, at: nowMs }; pdfStatCache.set(r.id, c); }
+    }
+    if (c.size !== data.length) continue;
+    if (!c.hash) {
+      try {
+        const st = fs.statSync(c.path);
+        if (st.size !== c.size || st.mtimeMs !== c.mtimeMs) { c.size = st.size; c.mtimeMs = st.mtimeMs; c.at = nowMs; if (c.size !== data.length) continue; }
+        c.hash = sha256(fs.readFileSync(c.path));
+      } catch { pdfStatCache.delete(r.id); continue; }
+    }
     if (c.hash !== h) continue;
     const row = q1(`SELECT ${PAPER_COLS} FROM papers WHERE id=?`, r.id);
     if (row) return rowToPaper(row);
@@ -252,6 +296,7 @@ export async function importUpload({ filename, data }, opts = {}) {
     const existing = (opts.doi ? findExisting({ doi: opts.doi }) : null) || findExistingPdf(data);
     if (existing && !opts.force) return { paper: withCollections(existing, opts.collections), existing: true };
     const paper = createPaper({ import_type: 'pdf', title: opts.title || filename.replace(/\.pdf$/i, ''), authors: splitAuthors(opts.authors), doi: opts.doi || null, venue: opts.venue || null, year: opts.year ? +opts.year : null, pdfBuffer: data, collections: opts.collections || ['inbox'] });
+    await flushPaperWrites(paper.id);
     return { paper, existing: false };
   }
   try {
@@ -261,18 +306,19 @@ export async function importUpload({ filename, data }, opts = {}) {
     const meta = { tex_main: doc.meta.mainFile, tex_files: Object.keys(un.files).length };
     const existing = ax ? findExisting({ arxiv_id: ax[1] }) : findExisting({ title: opts.title || doc.meta.title });
     // 库里已有同一篇（例如先传了 PDF）：把源码挂上去，而不是重复建档
-    if (existing && !opts.force) return attachSource(withCollections(existing, opts.collections), data, meta, ax?.[1]);
+    if (existing && !opts.force) return await attachSource(withCollections(existing, opts.collections), data, meta, ax?.[1]);
     // arXiv 源码且库里没有：联网补全元数据与 PDF；离线时退回"仅按源码解析"
-    if (ax && !opts.doi) { try { const r = await importLink(`https://arxiv.org/abs/${ax[1]}`, { tex: true, collections: opts.collections }); return r.existing ? attachSource(r.paper, data, meta) : { paper: r.paper, existing: false }; } catch {} }
+    if (ax && !opts.doi) { try { const r = await importLink(`https://arxiv.org/abs/${ax[1]}`, { tex: true, collections: opts.collections }); return r.existing ? await attachSource(r.paper, data, meta) : { paper: r.paper, existing: false }; } catch {} }
     const paper = createPaper({ import_type: 'tex', title: opts.title || doc.meta.title, authors: opts.authors ? splitAuthors(opts.authors) : (doc.meta.authorsRaw ? splitAuthors(doc.meta.authorsRaw) : []), arxiv_id: ax?.[1] || null, doi: opts.doi || null, year: opts.year ? +opts.year : null, srcBuffer: data, abstract: null, collections: opts.collections || ['inbox'], meta });
+    await flushPaperWrites(paper.id);
     return { paper, existing: false };
   } catch (e) { throw new HttpError(400, `文件既不是 PDF，也无法按 TeX 源码解析：${e.message}`); }
 }
 
 // 把 TeX 源码包挂到已有论文上，并作废旧文档缓存，使下次精读走"PDF + TeX"双通道
-function attachSource(paper, data, meta, arxivId) {
+async function attachSource(paper, data, meta, arxivId) {
   const srcPath = path.join(DATA_DIR, 'pdfs', paper.id + '.src');
-  if (data.length < 40 * 1024 * 1024) fs.writeFileSync(srcPath, data);
+  if (data.length < 40 * 1024 * 1024) await fs.promises.writeFile(srcPath, data);
   run('UPDATE papers SET tex_path=? WHERE id=?', data.length < 40 * 1024 * 1024 ? srcPath : null, paper.id);
   if (arxivId && !paper.arxiv_id) run('UPDATE papers SET arxiv_id=? WHERE id=?', arxivId, paper.id);
   updatePaper(paper.id, { meta: { ...(paper.meta || {}), ...meta } });
@@ -300,9 +346,10 @@ export function updatePaper(id, patch) {
   }
   if (!sets.length) return getPaper(id);
   sets.push('updated_at=?'); vals.push(now()); vals.push(id);
-  // 标题变了 → 标题查重缓存失效（台账 F-21：此前 rename 后旧标题仍命中、新标题查不到）
-  if (patch.title !== undefined) { titleCache.rows = null; titleCache.norm.clear(); }
+  // 标题变了 → 增量更新标题查重映射（台账 F-21：此前 rename 后旧标题仍命中、新标题查不到）
+  const oldTitle = patch.title !== undefined ? q1('SELECT title FROM papers WHERE id=?', id)?.title : undefined;
   run(`UPDATE papers SET ${sets.join(', ')} WHERE id=?`, ...vals);
+  if (patch.title !== undefined) { titleCacheDelete(oldTitle, id); titleCacheSet(patch.title, id); }
   if (patch.meta) syncIdentifiers(id, patch.meta);
   // papers_fts 由 db.mjs 的 papers_fts_au 触发器按行同步（台账 F-10），这里不再逐次调用 ftsSync（code-audit 0846ff）
   return getPaper(id);
@@ -324,45 +371,47 @@ export async function ensurePaperFiles(paper) {
   for (const res of fileResolvers) {
     const r = await res(paper).catch(e => { if (e?.code === 'GH_RATE') throw e; return null; });
     if (!r) continue;
-    if (r.pdf && !pdf && isPdf(r.pdf)) { fs.writeFileSync(pdfPath, r.pdf); pdf = pdfPath; }
-    if (r.text && !tex && r.text.buf?.length) { fs.writeFileSync(srcPath, r.text.buf); tex = srcPath; }
+    if (r.pdf && !pdf && isPdf(r.pdf)) { await fs.promises.writeFile(pdfPath, r.pdf); pdf = pdfPath; }
+    if (r.text && !tex && r.text.buf?.length) { await fs.promises.writeFile(srcPath, r.text.buf); tex = srcPath; }
     resolved = true; break;
   }
   if (resolved && !pdf && !tex) { run('UPDATE papers SET pdf_path=NULL, tex_path=NULL WHERE id=?', paper.id); throw Object.assign(new Error('集合仓库里没有找到可读的全文文件'), { code: 'NO_SOURCE' }); }
   if (!resolved) {
   if (!pdf && paper.arxiv_id) {
-    try { await polite(1500); const r = await fetchBuffer(`https://arxiv.org/pdf/${paper.arxiv_id}`, { headers: { 'User-Agent': UA } }, 120000); if (isPdf(r.buf)) { fs.writeFileSync(pdfPath, r.buf); pdf = pdfPath; } } catch {}
-    if (pdf && !tex) { try { await polite(1500); const s = await fetchBuffer(`https://arxiv.org/e-print/${paper.arxiv_id}`, { headers: { 'User-Agent': UA } }, 120000); if (!isPdf(s.buf) && s.buf.length < 40 * 1024 * 1024) { fs.writeFileSync(srcPath, s.buf); tex = srcPath; } } catch {} }
+    try { await polite(1500); const r = await fetchBuffer(`https://arxiv.org/pdf/${paper.arxiv_id}`, { headers: { 'User-Agent': UA } }, 120000); if (isPdf(r.buf)) { await fs.promises.writeFile(pdfPath, r.buf); pdf = pdfPath; } } catch {}
+    if (pdf && !tex) { try { await polite(1500); const s = await fetchBuffer(`https://arxiv.org/e-print/${paper.arxiv_id}`, { headers: { 'User-Agent': UA } }, 120000); if (!isPdf(s.buf) && s.buf.length < 40 * 1024 * 1024) { await fs.promises.writeFile(srcPath, s.buf); tex = srcPath; } } catch {} }
   }
-  if (!pdf && paper.url && /\.pdf(\?|$)/i.test(paper.url)) { try { await polite(); const r = await fetchBuffer(paper.url, { headers: { 'User-Agent': UA } }, 120000); if (isPdf(r.buf)) { fs.writeFileSync(pdfPath, r.buf); pdf = pdfPath; } } catch {} }
+  if (!pdf && paper.url && /\.pdf(\?|$)/i.test(paper.url)) { try { await polite(); const r = await fetchBuffer(paper.url, { headers: { 'User-Agent': UA } }, 120000); if (isPdf(r.buf)) { await fs.promises.writeFile(pdfPath, r.buf); pdf = pdfPath; } } catch {} }
   if (!pdf && !paper.arxiv_id) {
     const oa = paper.meta?.oa_url || paper.meta?.pdf_url;
-    if (oa) { try { await polite(); const r = await fetchBuffer(oa, { headers: { 'User-Agent': UA } }, 120000); if (isPdf(r.buf)) { fs.writeFileSync(pdfPath, r.buf); pdf = pdfPath; } } catch {} }
-    if (!pdf && paper.doi) { const m = /^10\.48550\/arxiv\.(.+)$/i.exec(paper.doi); if (m) { try { await polite(1500); const r = await fetchBuffer(`https://arxiv.org/pdf/${m[1]}`, { headers: { 'User-Agent': UA } }, 120000); if (isPdf(r.buf)) { fs.writeFileSync(pdfPath, r.buf); pdf = pdfPath; } } catch {} } }
+    if (oa) { try { await polite(); const r = await fetchBuffer(oa, { headers: { 'User-Agent': UA } }, 120000); if (isPdf(r.buf)) { await fs.promises.writeFile(pdfPath, r.buf); pdf = pdfPath; } } catch {} }
+    if (!pdf && paper.doi) { const m = /^10\.48550\/arxiv\.(.+)$/i.exec(paper.doi); if (m) { try { await polite(1500); const r = await fetchBuffer(`https://arxiv.org/pdf/${m[1]}`, { headers: { 'User-Agent': UA } }, 120000); if (isPdf(r.buf)) { await fs.promises.writeFile(pdfPath, r.buf); pdf = pdfPath; } } catch {} } }
   }
   }
   run('UPDATE papers SET pdf_path=?, tex_path=? WHERE id=?', pdf, tex, paper.id);
   return { pdf, tex };
 }
 export function deletePaper(id) {
-  const p = q1('SELECT pdf_path, tex_path FROM papers WHERE id=?', id);
+  const p = q1('SELECT pdf_path, tex_path, title FROM papers WHERE id=?', id);
   const runIds = q('SELECT id FROM runs WHERE paper_id=?', id).map(r => r.id);
-  // 级联清理该论文的运行/节点/事件/Agent 任务/速读简报等残留（台账 F-16）；papers_fts 由 papers_fts_ad 触发器按 rowid 删除
-  run('DELETE FROM papers WHERE id=?', id);
-  run('DELETE FROM docs WHERE paper_id=?', id);
-  run('DELETE FROM paper_edges WHERE a=? OR b=?', id, id);
-  run('UPDATE tracker_items SET paper_id=NULL WHERE paper_id=?', id);
-  run('DELETE FROM paper_identifiers WHERE paper_id=?', id);
-  run('DELETE FROM briefs WHERE paper_id=?', id);
-  for (const rid of runIds) {
-    run('DELETE FROM nodes WHERE run_id=?', rid);
-    run('DELETE FROM events WHERE run_id=?', rid);
-    run('DELETE FROM agent_tasks WHERE run_id=?', rid);
-    run('DELETE FROM llm_calls WHERE run_id=?', rid);
-  }
-  run('DELETE FROM runs WHERE paper_id=?', id);
-  run('DELETE FROM agent_tasks WHERE paper_id=?', id);
-  // 标题查重缓存失效：否则已删论文的标题仍会被 findExisting 命中（内部按 DB 复核会删除旧项，这里直接清空）
-  titleCache.rows = null; titleCache.norm.clear();
+  // 级联清理放进单事务（R8-P2-10）：此前几十条逐条 autocommit；papers_fts 由 papers_fts_ad 触发器按 rowid 删除
+  tx(() => {
+    run('DELETE FROM papers WHERE id=?', id);
+    run('DELETE FROM docs WHERE paper_id=?', id);
+    run('DELETE FROM paper_edges WHERE a=? OR b=?', id, id);
+    run('UPDATE tracker_items SET paper_id=NULL WHERE paper_id=?', id);
+    run('DELETE FROM paper_identifiers WHERE paper_id=?', id);
+    run('DELETE FROM briefs WHERE paper_id=?', id);
+    for (const rid of runIds) {
+      run('DELETE FROM nodes WHERE run_id=?', rid);
+      run('DELETE FROM events WHERE run_id=?', rid);
+      run('DELETE FROM agent_tasks WHERE run_id=?', rid);
+      run('DELETE FROM llm_calls WHERE run_id=?', rid);
+    }
+    run('DELETE FROM runs WHERE paper_id=?', id);
+    run('DELETE FROM agent_tasks WHERE paper_id=?', id);
+  });
+  // 标题查重映射增量移除；文件删除放到事务之后（失败不回滚 DB，也不在事务里做 I/O）
+  titleCacheDelete(p?.title, id); pdfStatCache.delete(id);
   for (const f of [p?.pdf_path, p?.tex_path]) if (f && fs.existsSync(f)) fs.unlinkSync(f);
 }

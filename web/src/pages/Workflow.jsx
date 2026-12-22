@@ -1,6 +1,7 @@
 // 运行详情：React Flow 工作流画布（3 阶段 × 18 节点）+ SSE 实时 + 节点账本/产出 + Agent 接管面板 + 事件日志
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { ReactFlow, Background, Controls, MiniMap, Handle, Position, MarkerType } from '@xyflow/react';
+import '@xyflow/react/dist/style.css';   // 样式随 React Flow 一起懒加载，首屏不再引入（R8-P1-09）
 import { usePoll, useSSE, get, post, fmt, dl, copy, downloadText, TIERS } from '../api.js';
 import { nav, navBack, useApp } from '../app.jsx';
 import { Card, Chip, TierChip, Btn, Prog, Markdown, Tabs, Empty, Err, KV } from '../ui.jsx';

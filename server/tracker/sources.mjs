@@ -9,7 +9,14 @@ import { pdfPageText } from '../ingest/pdf.mjs';
 export const labs = () => getSetting('tracker.labs', []);
 export const labOf = (id) => labs().find(l => l.id === id) || null;
 const esc = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-export const labRe = (lab) => new RegExp('(?:' + lab.aliases.map(esc).join('|') + ')', 'i');
+export const labRe = (lab) => {
+  // 按实验室别名列表缓存正则（R8-P3）：triageCandidate 每条候选 × 每个实验室都会重新 new RegExp
+  const key = (lab.id || '') + '\u0001' + (lab.aliases || []).join('\u0001');
+  let re = labReCache.get(key);
+  if (!re) { if (labReCache.size >= 64) labReCache.clear(); re = new RegExp('(?:' + (lab.aliases || []).map(esc).join('|') + ')', 'i'); labReCache.set(key, re); }
+  return re;
+};
+const labReCache = new Map();
 
 const FIELD_BY_ID = { 17: 'cs', 26: 'math', 31: 'physics', 28: 'neuro', 13: 'bio', 27: 'medicine', 22: 'engineering', 30: 'pharma', 16: 'chemistry', 25: 'materials', 14: 'business', 33: 'social', 32: 'psychology', 18: 'decision', 19: 'earth', 23: 'environment', 21: 'energy', 20: 'economics', 12: 'arts', 11: 'agri', 15: 'chemeng', 24: 'immuno', 29: 'nursing', 34: 'vet', 35: 'health', 36: 'dentistry', 10: 'general', 4: 'health' };
 export const catField = (cat = '') => /^cs\.|^stat\./i.test(cat) ? 'cs' : /^math\./i.test(cat) ? 'math' : /^(physics|astro-ph|hep-|cond-mat|nlin|quant-ph|gr-qc|physics-)/i.test(cat) ? 'physics' : /^q-bio/i.test(cat) ? 'bio' : /^eess/i.test(cat) ? 'engineering' : 'other';

@@ -39,6 +39,15 @@ function srcUpdate(id, name, kind, patch) {
 }
 
 // ---------- 每日扫描 ----------
+// 有限并发执行独立任务组（R8-P2-15）：此前五路发现源全部串行（最近一次 165s），
+// 并发展开「OpenAlex 组 / arXiv 花名册 / arXiv 进展 / arXiv AI 署名 / GitHub / Hubs」；
+// 同源内部保持串行（共享 politeArxiv 限速与 OpenAlex 预算熔断语义），结果按任务组顺序拼接保持稳定。
+async function runPool(tasks, limit = 3) {
+  const out = new Array(tasks.length); let next = 0;
+  const worker = async () => { while (next < tasks.length) { const i = next++; out[i] = await tasks[i](); } };
+  await Promise.all(Array.from({ length: Math.min(limit, tasks.length) }, worker));
+  return out;
+}
 export async function runScan({ manual = false } = {}) {
   if (scanning) return { skipped: true, reason: '已有扫描在进行中' };
   scanning = true; invalidateOverview(); emit('tracker', 'state', trackerState());
@@ -47,40 +56,56 @@ export async function runScan({ manual = false } = {}) {
   const since = addDays(cur.last || until, -look);
   const results = []; const t0 = Date.now();
   try {
-    outer: for (const lab of labs()) for (const m of ['ror', 'raw']) {
-      const id = `openalex-${m}:${lab.id}`; const t = Date.now();
-      try { const r = await scanOpenAlex(lab, { since, to: until, mode: m }); results.push({ source: id, ...r, ms: Date.now() - t }); srcUpdate(id, `OpenAlex ${m === 'ror' ? '机构 ROR' : '原始机构串'} · ${lab.name}`, 'openalex', { status: 'ok', stats: r, cursor: { since, until }, last_run: now() }); }
-      catch (e) { results.push({ source: id, error: e.message }); srcUpdate(id, `OpenAlex ${m} · ${lab.name}`, 'openalex', { status: 'error', log: e.message, last_run: now() }); if (/预算耗尽/.test(e.message)) break outer; }
-    }
-    for (const lab of labs()) {
-      const id = `arxiv-roster:${lab.id}`; const t = Date.now();
-      try { const r = await scanArxivRoster(lab, { since, until, verifyBudget: s.verifyBudget ?? 40 }); results.push({ source: id, ...r, ms: Date.now() - t }); srcUpdate(id, `arXiv 花名册 · ${lab.name}`, 'arxiv', { status: 'ok', stats: r, cursor: { since, until }, last_run: now() }); }
-      catch (e) { results.push({ source: id, error: e.message }); srcUpdate(id, `arXiv 花名册 · ${lab.name}`, 'arxiv', { status: 'error', log: e.message, last_run: now() }); }
-    }
-    if (s.progressFeed !== false) {
+    const tasks = [];
+    tasks.push(async () => {
+      const out = []; let stop = false;
+      for (const lab of labs()) {
+        if (stop) break;
+        for (const m of ['ror', 'raw']) {
+          const id = `openalex-${m}:${lab.id}`; const t = Date.now();
+          try { const r = await scanOpenAlex(lab, { since, to: until, mode: m }); out.push({ source: id, ...r, ms: Date.now() - t }); srcUpdate(id, `OpenAlex ${m === 'ror' ? '机构 ROR' : '原始机构串'} · ${lab.name}`, 'openalex', { status: 'ok', stats: r, cursor: { since, until }, last_run: now() }); }
+          catch (e) { out.push({ source: id, error: e.message }); srcUpdate(id, `OpenAlex ${m} · ${lab.name}`, 'openalex', { status: 'error', log: e.message, last_run: now() }); if (/预算耗尽/.test(e.message)) { stop = true; break; } }
+        }
+      }
+      return out;
+    });
+    tasks.push(async () => {
+      const out = [];
+      for (const lab of labs()) {
+        const id = `arxiv-roster:${lab.id}`; const t = Date.now();
+        try { const r = await scanArxivRoster(lab, { since, until, verifyBudget: s.verifyBudget ?? 40 }); out.push({ source: id, ...r, ms: Date.now() - t }); srcUpdate(id, `arXiv 花名册 · ${lab.name}`, 'arxiv', { status: 'ok', stats: r, cursor: { since, until }, last_run: now() }); }
+        catch (e) { out.push({ source: id, error: e.message }); srcUpdate(id, `arXiv 花名册 · ${lab.name}`, 'arxiv', { status: 'error', log: e.message, last_run: now() }); }
+      }
+      return out;
+    });
+    if (s.progressFeed !== false) tasks.push(async () => {
       const t = Date.now();
-      try { const r = await scanArxivProgress({ since, until, cap: s.progressCap ?? 40 }); results.push({ source: 'arxiv-progress', ...r, ms: Date.now() - t }); srcUpdate('arxiv-progress', 'arXiv 重大进展短语', 'arxiv', { status: 'ok', stats: r, cursor: { since, until }, last_run: now() }); }
-      catch (e) { results.push({ source: 'arxiv-progress', error: e.message }); srcUpdate('arxiv-progress', 'arXiv 重大进展短语', 'arxiv', { status: 'error', log: e.message, last_run: now() }); }
-    }
-    if (s.github !== false) {
+      try { const r = await scanArxivProgress({ since, until, cap: s.progressCap ?? 40 }); srcUpdate('arxiv-progress', 'arXiv 重大进展短语', 'arxiv', { status: 'ok', stats: r, cursor: { since, until }, last_run: now() }); return [{ source: 'arxiv-progress', ...r, ms: Date.now() - t }]; }
+      catch (e) { srcUpdate('arxiv-progress', 'arXiv 重大进展短语', 'arxiv', { status: 'error', log: e.message, last_run: now() }); return [{ source: 'arxiv-progress', error: e.message }]; }
+    });
+    if (s.github !== false) tasks.push(async () => {
       const t = Date.now();
-      try { const r = await scanGithub(); results.push({ source: 'github', fresh: r.fresh, pushed: r.pushed, errors: r.repos.filter(x => x.error), ms: Date.now() - t }); srcUpdate('github', 'GitHub Orgs', 'github', { status: r.repos.some(x => x.error) ? 'partial' : 'ok', stats: r, cursor: { until }, last_run: now() }); }
-      catch (e) { results.push({ source: 'github', error: e.message }); srcUpdate('github', 'GitHub Orgs', 'github', { status: 'error', log: e.message, last_run: now() }); }
-    }
-    if (s.hubs !== false) {
+      try { const r = await scanGithub(); srcUpdate('github', 'GitHub Orgs', 'github', { status: r.repos.some(x => x.error) ? 'partial' : 'ok', stats: r, cursor: { until }, last_run: now() }); return [{ source: 'github', fresh: r.fresh, pushed: r.pushed, errors: r.repos.filter(x => x.error), ms: Date.now() - t }]; }
+      catch (e) { srcUpdate('github', 'GitHub Orgs', 'github', { status: 'error', log: e.message, last_run: now() }); return [{ source: 'github', error: e.message }]; }
+    });
+    if (s.hubs !== false) tasks.push(async () => {
       // 集合仓库通道：AI 攻克开放难题的成果集中在这里（而非论文）；目录页有 ETag 缓存，未改动时不耗 GitHub 限额
       const t = Date.now();
-      try { const r = await scanHubs(); results.push({ source: 'hubs', hubs: Object.fromEntries(Object.entries(r.hubs || {}).map(([k, v]) => [k, v.error ? { error: v.error } : { manuscripts: v.manuscripts, fresh: v.fresh }])), errors: Object.values(r.hubs || {}).filter(v => v.error).length, ms: Date.now() - t }); }
-      catch (e) { results.push({ source: 'hubs', error: e.message }); }
-    }
-    if (s.eventDiscovery !== false) {
+      try { const r = await scanHubs(); return [{ source: 'hubs', hubs: Object.fromEntries(Object.entries(r.hubs || {}).map(([k, v]) => [k, v.error ? { error: v.error } : { manuscripts: v.manuscripts, fresh: v.fresh }])), errors: Object.values(r.hubs || {}).filter(v => v.error).length, ms: Date.now() - t }]; }
+      catch (e) { return [{ source: 'hubs', error: e.message }]; }
+    });
+    if (s.eventDiscovery !== false) tasks.push(async () => {
       // 事件定位：arXiv 上「同时提到 Lean / 形式化与具体模型」的新论文 → 事件候选（在「事件台账」里核查后才成为事件）
-      const t = Date.now();
-      try { const r = await scanArxivAiMention({ since, until, cap: s.eventCap ?? 40 }); results.push({ source: 'arxiv-ai-mention', ...r, ms: Date.now() - t }); srcUpdate('arxiv-ai-mention', 'arXiv AI 署名（事件定位）', 'arxiv', { status: r.errors.length ? 'partial' : 'ok', stats: r, cursor: { since, until }, last_run: now() });
+      const out = []; const t = Date.now();
+      try {
+        const r = await scanArxivAiMention({ since, until, cap: s.eventCap ?? 40 }); out.push({ source: 'arxiv-ai-mention', ...r, ms: Date.now() - t });
+        srcUpdate('arxiv-ai-mention', 'arXiv AI 署名（事件定位）', 'arxiv', { status: r.errors.length ? 'partial' : 'ok', stats: r, cursor: { since, until }, last_run: now() });
         // 台账里超过 48 小时没核查的事件自动排队复核（Agent 模式下等待 Agent 领取；tracker.schedule.eventAutoVerify=false 可关）
-        if (s.eventAutoVerify !== false) { try { results.push({ source: 'event-verify', ...verifyStale({ maxAgeH: s.eventVerifyAgeH ?? 48, limit: s.eventVerifyLimit ?? 10 }) }); } catch (e) { results.push({ source: 'event-verify', error: e.message }); } } }
-      catch (e) { results.push({ source: 'arxiv-ai-mention', error: e.message }); srcUpdate('arxiv-ai-mention', 'arXiv AI 署名（事件定位）', 'arxiv', { status: 'error', log: e.message, last_run: now() }); }
-    }
+        if (s.eventAutoVerify !== false) { try { out.push({ source: 'event-verify', ...verifyStale({ maxAgeH: s.eventVerifyAgeH ?? 48, limit: s.eventVerifyLimit ?? 10 }) }); } catch (e) { out.push({ source: 'event-verify', error: e.message }); } }
+      } catch (e) { out.push({ source: 'arxiv-ai-mention', error: e.message }); srcUpdate('arxiv-ai-mention', 'arXiv AI 署名（事件定位）', 'arxiv', { status: 'error', log: e.message, last_run: now() }); }
+      return out;
+    });
+    for (const arr of await runPool(tasks, 3)) results.push(...arr);
     setSetting('tracker.cursor', { last: until, previous: cur.last || null, since, runs: (cur.runs || 0) + 1 });
     setSetting('tracker.lastScanAt', now());
   } finally { scanning = false; invalidateOverview(); }
@@ -175,7 +200,8 @@ export function rescoreLevels() {
     restored++;
   }
   });
-  computeBursts(); return { rescored: n, scanned: rows.length, aiRejected, restored };
+  // 重评后的同期交卷改为延迟合并（R8-P2-07）：computeBursts 要扫 1.1 万条并 upsert 数百 burst，不再阻塞重评响应
+  scheduleBursts(); return { rescored: n, scanned: rows.length, aiRejected, restored };
 }
 
 // ---------- 精读队列（惰性物化）----------
@@ -250,18 +276,30 @@ export function applyJudge(itemId, d) {
 export async function judgeItems(ids) {
   const out = { judged: 0, queued: 0, errors: [] };
   const sys = fill(getPrompt('judge').system, {}) + `\n候选实验室：${labs().map(l => `${l.id}=${l.name}(${l.aliases.join('/')})`).join('；')}`;
-  for (const id of ids) {
-    const it = q1('SELECT * FROM tracker_items WHERE id=?', id); if (!it) continue;
-    const p = it.paper_id ? q1('SELECT * FROM papers WHERE id=?', it.paper_id) : null;
-    const input = judgeInput(it, p);
-    if (routeFor('tracker') === 'model') {
-      try { const r = await llmCall({ nodeKey: 'judge:' + id, tier: 'low', system: sys, userTpl: '{{INPUT}}', items: [{ key: 'meta', title: '论文元数据', priority: 1, text: input }], maxTokens: 700 }); applyJudge(id, r.data); out.judged++; }
-      catch (e) { out.errors.push({ id, error: e.message.slice(0, 160) }); }
-    } else {
+  if (routeFor('tracker') === 'model') {
+    // 并发评审（R8-P2-07）：最多 3 路并行调用 LLM，此前 40 条串行（单条失败/慢请求会拖住整批）
+    let next = 0; const total = ids.length;
+    const worker = async () => {
+      while (next < total) {
+        const id = ids[next++];
+        const it = q1('SELECT * FROM tracker_items WHERE id=?', id); if (!it) continue;
+        const p = it.paper_id ? q1('SELECT * FROM papers WHERE id=?', it.paper_id) : null;
+        const input = judgeInput(it, p);
+        try {
+          const r = await llmCall({ nodeKey: 'judge:' + id, tier: 'low', system: sys, userTpl: '{{INPUT}}', items: [{ key: 'meta', title: '论文元数据', priority: 1, text: input }], maxTokens: 700 });
+          applyJudge(id, r.data); out.judged++;
+        } catch (e) { out.errors.push({ id, error: e.message.slice(0, 160) }); }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(3, Math.max(1, total)) }, worker));
+  } else {
+    for (const id of ids) {
+      const it = q1('SELECT * FROM tracker_items WHERE id=?', id); if (!it) continue;
+      const p = it.paper_id ? q1('SELECT * FROM papers WHERE id=?', it.paper_id) : null;
       // 去重：同一 tracker_item 已有 pending 的 judge 任务时不再重复建（此前连续两次调用各建一条，实测 40 项 × 2 条待处理）
       const key = 'judge:' + id;
       if (q1("SELECT id FROM agent_tasks WHERE node_key=? AND status='pending'", key)) { out.queued++; continue; }
-      const taskId = createAgentTask({ runId: null, paperId: p?.id || null, nodeKey: key, title: `追踪评审：《${(p?.title || it.id).slice(0, 60)}》`, system: sys, contextText: input, schema: JUDGE_SCHEMA });
+      const taskId = createAgentTask({ runId: null, paperId: p?.id || null, nodeKey: key, title: `追踪评审：《${(p?.title || it.id).slice(0, 60)}》`, system: sys, contextText: judgeInput(it, p), schema: JUDGE_SCHEMA });
       run('UPDATE tracker_items SET payload=? WHERE id=?', S({ ...J(it.payload, {}), judgeTask: taskId }), id); out.queued++;
     }
   }

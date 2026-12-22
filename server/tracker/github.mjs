@@ -162,8 +162,10 @@ export async function ghSnapshotMem(repo, ref, { maxBytes = 120 * 1024 * 1024, m
   const gz = Buffer.from(await r.arrayBuffer());
   if (gz.length > maxBytes) throw Object.assign(new Error(`${repo} 压缩包 ${Math.round(gz.length / 1048576)} MB，超过上限`), { code: 'GH_TOO_BIG' });
   let raw;
-  try { raw = zlib.gunzipSync(gz, { maxOutputLength: MAX_UNPACKED }); }
-  catch { throw Object.assign(new Error(`${repo} 解压后超过 ${Math.round(MAX_UNPACKED / 1048576)} MB 上限，拒绝处理`), { code: 'GH_TOO_BIG' }); }
+  try {
+    // 异步解压（R8-P3）：大仓库 tarball 的 gunzip 不再阻塞事件循环
+    raw = await new Promise((resolve, reject) => zlib.gunzip(gz, { maxOutputLength: MAX_UNPACKED }, (err, out) => err ? reject(err) : resolve(out)));
+  } catch { throw Object.assign(new Error(`${repo} 解压后超过 ${Math.round(MAX_UNPACKED / 1048576)} MB 上限，拒绝处理`), { code: 'GH_TOO_BIG' }); }
   const files = new Map();
   for (const [p, buf] of untar(raw)) {
     if (p.startsWith('/') || p.split('/').some(x => x === '..') || /\.git\//.test(p)) continue;

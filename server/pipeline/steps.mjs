@@ -4,10 +4,8 @@ import { q, q1, run, J, S, now, getSetting } from '../db.mjs';
 import { tok, chunkBlocks, BM25, pageRefs, findPage } from './compiler.mjs';
 import { getPrompt, fill, SCHEMAS } from '../skills.mjs';
 import { LIMITS } from '../llm/limits.mjs';
-import { extractPdf } from '../ingest/pdf.mjs';
-import { unpackSource, texToDocument } from '../ingest/tex.mjs';
+import { parsePdfInWorker, parseTexInWorker, parsePlainInWorker } from '../ingest/parse-pool.mjs';
 import { ensurePaperFiles, getPaper, updatePaper } from '../ingest/import.mjs';
-import { plainToDocument } from '../ingest/plain.mjs';
 import { hubContextOf } from '../tracker/hub.mjs';
 
 const BLOCK_TITLES = ['', '文献基本资料', '主要研究内容', '研究方法', '样本量', '研究时间', '图表解析', '主要结论', '创新点', '局限性', '研究可复刻性', '核心要点总结'];
@@ -42,16 +40,35 @@ function appendDoc(doc, extra) {
 
 export async function ingest(ctx) {
   const paper = getPaper(ctx.paperId);
-  let saved = q1('SELECT doc FROM docs WHERE paper_id=?', paper.id)?.doc;
-  if (!saved) {
+  const saved = q1('SELECT doc FROM docs WHERE paper_id=?', paper.id)?.doc;
+  if (saved) {
+    ctx.doc = J(saved);
+  } else {
     const paths = await ensurePaperFiles(paper);
     let base = null, pdfDoc = null, textDoc = null; const notes = [];
     const hubLang = paper.meta?.hub?.textLang;   // 集合仓库条目：.src 是仓库里的 README / Lean 源文件，不是 TeX
+    // 读盘异步化 + 解析进 worker 线程（R8-P1-06 / P3 TeX）：主线程只传字节，不跑 pdf.js / TeX 切分
     if (paths.tex) {
-      if (hubLang) { try { textDoc = plainToDocument(fs.readFileSync(paths.tex, 'utf8'), { title: '仓库说明与定理陈述', lang: hubLang }); notes.push(`仓库文本解析（${hubLang}）：${textDoc.sections.length} 节 / ${textDoc.blocks.length} 段`); } catch (e) { notes.push('仓库文本解析失败：' + e.message); } }
-      else { try { const t = texToDocument(unpackSource(fs.readFileSync(paths.tex), 'src').files, 'src'); base = t; notes.push(`TeX 源码解析：${t.sections.length} 节 / ${t.figures.length} 图表`); } catch (e) { notes.push('TeX 解析失败：' + e.message); } }
+      if (hubLang) {
+        try {
+          const text = await fs.promises.readFile(paths.tex, 'utf8');
+          textDoc = await parsePlainInWorker(text, { title: '仓库说明与定理陈述', lang: hubLang });
+          notes.push(`仓库文本解析（${hubLang}）：${textDoc.sections.length} 节 / ${textDoc.blocks.length} 段`);
+        } catch (e) { notes.push('仓库文本解析失败：' + e.message); }
+      } else {
+        try {
+          const buf = await fs.promises.readFile(paths.tex);
+          const t = await parseTexInWorker(buf, 'src');
+          base = t; notes.push(`TeX 源码解析：${t.sections.length} 节 / ${t.figures.length} 图表`);
+        } catch (e) { notes.push('TeX 解析失败：' + e.message); }
+      }
     }
-    if (paths.pdf) { pdfDoc = await extractPdf(fs.readFileSync(paths.pdf)); notes.push(`PDF 解析：${pdfDoc.stats.pages} 页 / ${pdfDoc.sections.length} 节 / ${pdfDoc.figures.length} 图表`); if (!base) base = pdfDoc; }
+    if (paths.pdf) {
+      const buf = await fs.promises.readFile(paths.pdf);
+      pdfDoc = await parsePdfInWorker(buf);
+      notes.push(`PDF 解析：${pdfDoc.stats.pages} 页 / ${pdfDoc.sections.length} 节 / ${pdfDoc.figures.length} 图表`);
+      if (!base) base = pdfDoc;
+    }
     if (pdfDoc && textDoc) { appendDoc(pdfDoc, textDoc); base = pdfDoc; }   // 论文 PDF 为主，仓库说明（贡献方式、验证方式）附在末尾
     if (!base) {
       base = { source: 'meta', sections: [{ id: 's0', title: '元数据（仅摘要）', kind: 'abstract', level: 0, page: null }], figures: [], pages: [],
@@ -61,15 +78,15 @@ export async function ingest(ctx) {
     if (base !== pdfDoc && pdfDoc) base.pages = pdfDoc.pages;
     else if (base === pdfDoc) base.pages = pdfDoc.pages;
     if (pdfDoc) { base.pageCount = pdfDoc.stats.pages; let last = 0; for (const s of base.sections) { if (!s.page) s.page = findPage(pdfDoc.pages, s.title, last); if (s.page) last = s.page - 1; } for (const f of base.figures || []) if (!f.page) f.page = findPage(pdfDoc.pages, f.caption); for (const b of base.blocks || []) if (!b.page) b.page = base.sections.find(s => s.id === b.section)?.page ?? null; }
-    const chars = (base.pages?.join('') || base.blocks.map(b => b.text).join('')).length;
-    base.stats = { ...(base.stats || {}), pages: pdfDoc?.stats.pages || base.stats?.pages || null, chars, tokens: tok(base.pages?.join('') || base.blocks.map(b => b.text).join('')), sections: base.sections.length, figures: base.figures.length, metadataOnly: base.source === 'meta' };
+    const fullText = base.pages?.join('') || base.blocks.map(b => b.text).join('');
+    const chars = fullText.length;
+    base.stats = { ...(base.stats || {}), pages: pdfDoc?.stats.pages || base.stats?.pages || null, chars, tokens: tok(fullText), sections: base.sections.length, figures: base.figures.length, metadataOnly: base.source === 'meta' };
     base.pdf = !!pdfDoc; base.notes = notes;
     run('INSERT OR REPLACE INTO docs(paper_id, doc) VALUES(?,?)', paper.id, S(base));
-    saved = S(base);
     if ((!paper.title || /未命名|^x$|\.pdf$/i.test(paper.title || '')) && base.meta.title) updatePaper(paper.id, { title: base.meta.title });
     if (!paper.abstract && base.source !== 'meta') updatePaper(paper.id, { pages: base.stats.pages });
+    ctx.doc = base;   // 直接放对象，避免 S(base) + J(saved) 的二次序列化/解析
   }
-  ctx.doc = J(saved);
   await ctx.log(`文档就绪：${ctx.doc.source} · ${ctx.doc.stats.pages || '—'} 页 · ${ctx.doc.stats.tokens} tok · ${ctx.doc.sections.length} 节 · ${ctx.doc.figures.length} 图表`);
   return { output: { ...ctx.doc.stats, source: ctx.doc.source, pdf: ctx.doc.pdf, notes: ctx.doc.notes || [], title: ctx.doc.meta?.title }, limited: ctx.doc.stats.metadataOnly };
 }
@@ -124,6 +141,10 @@ export async function map(ctx, { node }) {
 }
 
 export function blockItems(ctx, n) {
+  // 节点级记忆化（R8-P2-02）：block06 分批 / QA 重生成会反复调用同一 n，此前每次都重查 structure/assets/map/已生成板块并重拼全文
+  const cache = (ctx._blockItems ||= new Map());
+  const cached = cache.get(n);
+  if (cached) return cached;
   const doc = ctx.doc, p = ctx.paper(), st = ctx.out('structure'), as = ctx.out('assets'), mp = ctx.out('map');
   const items = [];
   items.push({ key: 'meta', title: '论文元数据', priority: 1, softCap: 700, text: `标题：${p.title || doc.meta?.title || ''}\n作者：${(p.authors || []).slice(0, 14).join('、')}\n发表：${p.venue || '—'} ${p.year || ''}\nDOI：${p.doi || '—'}\u3000arXiv：${p.arxiv_id || '—'}\n文献类型初判：${st?.typeGuess || '未知'}\n篇幅：${doc.stats.pages || '—'} 页，${doc.stats.sections} 节，${doc.stats.figures} 个图表\n文本来源：${doc.source === 'tex' ? 'LaTeX 源码' : doc.source === 'pdf' ? 'PDF 全文' : doc.source === 'lean' ? 'Lean 源文件（定理陈述）' : doc.source === 'text' ? '仓库说明文本' : '仅元数据/摘要'}` });
@@ -145,6 +166,7 @@ export function blockItems(ctx, n) {
   else if (as?.figures?.length) items.push({ key: 'figures', title: '图表清单（图注）', priority: 3, softCap: 1200, text: as.figures.map(f => `${f.id} (p.${f.page || '?'}): ${f.caption}`).join('\n') });
   if (n >= 10) items.push({ key: 'profile', title: '用户研究背景（个性化分析依据）', priority: 1, softCap: 700, text: getSetting('profile.research', '') });
   if (n >= 10) for (let k = 1; k <= (n === 10 ? 9 : 10); k++) { const b = ctx.out('block' + String(k).padStart(2, '0')); if (b?.markdown) items.push({ key: 'card:' + k, title: `已生成 · 板块 ${k} ${BLOCK_TITLES[k]}`, priority: 2, softCap: 170, text: b.markdown }); }
+  cache.set(n, items);
   return items;
 }
 

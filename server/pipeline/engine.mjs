@@ -3,8 +3,8 @@
 //   ① 手动导入的论文（直连通道 direct：用户手工导入，由 provider 直接执行，不进 Agent 等待队列）；
 //   ② 手动激活的运行/流水线队列（trigger 为 manual / tracker-manual：点「精读 / 开始精读 / 批量精读 / 精读未读材料」等）；
 // 追踪器自动收录、自动深读（tracker-auto）、每日速读/评审/核查等后台任务默认交 Agent；显式 force 或「切模型」可改派。
-import { q, q1, run, now, uid, S, J, getSetting } from '../db.mjs';
-import { emit } from '../http.mjs';
+import { q, q1, run, now, uid, S, J, getSetting, tx, rowToPaper } from '../db.mjs';
+import { emit, hasSse } from '../http.mjs';
 import { llmCall, routeFor, agentBudget, createAgentTask, waitAgentTask, agentPresenceActive, activeModels, LEASE_MS } from '../llm/index.mjs';
 import { compile, tok } from './compiler.mjs';
 import { workflowFor } from '../skills.mjs';
@@ -168,8 +168,18 @@ export function runSummaries(rows, { lite = false } = {}) {
   });
 }
 
+// 在途 LLM 调用的取消控制（R8-P2-03）：cancel / retry / skip / 切通道换代时主动 abort 旧代 fetch，不再白等 120s。
+const runAbort = new Map();
+export function abortRunCalls(runId) {
+  const set = runAbort.get(runId); if (!set) return;
+  for (const ctl of [...set]) { try { ctl.abort(); } catch {} }
+}
+function registerAbort(runId, ctl) { let s = runAbort.get(runId); if (!s) runAbort.set(runId, s = new Set()); s.add(ctl); }
+function unregisterAbort(runId, ctl) { const s = runAbort.get(runId); if (!s) return; s.delete(ctl); if (!s.size) runAbort.delete(runId); }
+
 function makeCtx(runId, gen = 0) {
-  const ctx = { runId, gen, doc: null, ledgers: [], usage: { in: 0, out: 0, calls: 0, agent: 0 }, lastVia: null, lastModel: null };
+  const ctx = { runId, gen, ledgers: [], usage: { in: 0, out: 0, calls: 0, agent: 0 }, lastVia: null, lastModel: null };
+  const abortCtl = new AbortController(); ctx.signal = abortCtl.signal; ctx._abortCtl = abortCtl; registerAbort(runId, abortCtl);
   // 本执行器是否已过期：运行被取消，或被 skip/retry/cancel 换代（此时旧执行器不得再写任何状态）
   ctx.stale = () => isStale(runId, gen);
   const row = q1('SELECT * FROM runs WHERE id=?', runId);
@@ -182,10 +192,32 @@ function makeCtx(runId, gen = 0) {
   if (ctx.route !== cfg.mode) { try { run('UPDATE runs SET config=? WHERE id=?', S({ ...cfg, mode: ctx.route }), runId); } catch {} }
   ctx.acq = ctx.direct ? dAcquire : acquire; ctx.rel = ctx.direct ? dRelease : release;
   ctx.paperId = q1('SELECT paper_id FROM runs WHERE id=?', runId)?.paper_id;
-  // 断点续跑：ingest 已完成被跳过时，从 docs 表预加载文档，避免后续节点读到空 ctx.doc
-  const savedDoc = q1('SELECT doc FROM docs WHERE paper_id=?', ctx.paperId)?.doc;
-  if (savedDoc) { try { ctx.doc = J(savedDoc); } catch { ctx.doc = null; } }
-  ctx.paper = () => getPaper(ctx.paperId);
+  // 断点续跑用的文档改为惰性加载（R8-P2-01/14）：只有真正进入需要 ctx.doc 的节点时才读 docs 并 JSON.parse（单篇可达 9.7MB）；
+  // 旧实现在 makeCtx 里预加载并解析，随后 ingest 又 SELECT/stringify/parse 一遍。
+  let docVal = undefined;
+  try {
+    Object.defineProperty(ctx, 'doc', {
+      enumerable: true, configurable: true,
+      get() {
+        if (docVal === undefined) {
+          const raw = q1('SELECT doc FROM docs WHERE paper_id=?', ctx.paperId)?.doc;
+          if (raw) { try { docVal = J(raw); } catch { docVal = null; } } else docVal = null;
+        }
+        return docVal;
+      },
+      set(v) { docVal = v; },
+    });
+  } catch { ctx.doc = null; }
+  // 节点级论文元数据缓存（R8-P2-14）：只取节点实际用到的列（不读 reading/figures 等大字段），同一执行器内只查一次
+  let paperCache = null, paperLoaded = false;
+  ctx.paper = () => {
+    if (!paperLoaded) {
+      paperLoaded = true;
+      const r = q1('SELECT id, source, kind, title, title_zh, authors, year, doi, arxiv_id, venue, abstract, status, collections, tags, lab, field, tracker_status, meta, created_at, updated_at FROM papers WHERE id=?', ctx.paperId);
+      paperCache = r ? rowToPaper(r) : null;
+    }
+    return paperCache;
+  };
   // 暴露取消查询：多批次节点（map 逐分片、block06 分批）必须自己在循环里检查，
   // 否则一次取消只会等该节点跑完全部分片才生效 —— 实测取消后 map 又跑了 18 分钟、
   // 烧掉 9 万 tokens 才被发现（台账 A2-8）。
@@ -201,7 +233,7 @@ function makeCtx(runId, gen = 0) {
       if (ctx.stale()) throw new Error('运行已取消');
       if (ctx.route === 'model') {
         try {
-          const r = await llmCall({ runId, nodeKey: o.nodeKey, tier: o.tier, system: o.system, userTpl: o.userTpl, items: o.items, json: true, maxTokens: o.maxTokens, onDelta: o.onDelta ? onDelta : undefined, schema: o.schema, generation: gen });
+          const r = await llmCall({ runId, nodeKey: o.nodeKey, tier: o.tier, system: o.system, userTpl: o.userTpl, items: o.items, json: true, maxTokens: o.maxTokens, onDelta: o.onDelta ? onDelta : undefined, schema: o.schema, generation: gen, signal: ctx.signal });
           if (ctx.stale()) throw new Error('运行已取消');
           ctx.usage.in += r.usage.in; ctx.usage.out += r.usage.out; ctx.usage.calls++; ctx.lastVia = 'model'; ctx.lastModel = r.model; ctx.ledgers.push(r.ledger);
           const cur = q1('SELECT tokens_in, tokens_out FROM nodes WHERE run_id=? AND key=?', runId, o.nodeKey);
@@ -266,7 +298,7 @@ function makeCtx(runId, gen = 0) {
   return ctx;
 }
 
-function broadcast(runId) { const r = q1('SELECT * FROM runs WHERE id=?', runId); if (r) emit('runs', 'run', runSummary(r)); }
+function broadcast(runId) { if (!hasSse('runs')) return; const r = q1('SELECT * FROM runs WHERE id=?', runId); if (r) emit('runs', 'run', runSummary(r)); }
 
 async function executeRun(runId, gen = 0) {
   let r = q1('SELECT * FROM runs WHERE id=?', runId); if (!r) return;
@@ -277,7 +309,8 @@ async function executeRun(runId, gen = 0) {
   setRun(runId, { status: 'running', started_at: r.started_at || now(), finished_at: null });
   broadcast(runId);
   try {
-    const nodes = q('SELECT * FROM nodes WHERE run_id=? ORDER BY idx', runId);
+    // 窄列：不读 input/output/log（单列最长 79 万字符，nodes 表 138MB）；runNode 只用到 key/status/started_at 等
+    const nodes = q('SELECT run_id, key, title, phase, idx, status, model, tier, started_at, deps FROM nodes WHERE run_id=? ORDER BY idx', runId);
     for (const n of nodes) {
       if (ctx.stale()) return;
       if (n.status === 'done' || n.status === 'skipped') continue;
@@ -300,6 +333,8 @@ async function executeRun(runId, gen = 0) {
     setRun(runId, { status: 'failed', finished_at: now(), stats: ctx.usage }); releasePaper(runId);
     run('INSERT INTO events(run_id,ts,type,data) VALUES(?,?,?,?)', runId, now(), 'error', S({ msg: e.message }));
     emit('run:' + runId, 'error', { msg: e.message }); broadcast(runId);
+  } finally {
+    unregisterAbort(runId, ctx._abortCtl);
   }
 }
 
@@ -346,6 +381,7 @@ export function cancelRun(runId) {
   const before = q1('SELECT status, generation FROM runs WHERE id=?', runId);
   if (!before) throw Object.assign(new Error('运行不存在'), { status: 404 });
   setRun(runId, { status: 'cancelled', finished_at: now(), generation: (before.generation || 0) + 1 });
+  abortRunCalls(runId);
   finishCancel(runId);
   return runSummary(q1('SELECT * FROM runs WHERE id=?', runId));
 }
@@ -354,6 +390,7 @@ export function retryRun(runId, { node } = {}) {
   const r = q1('SELECT * FROM runs WHERE id=?', runId); if (!r) throw Object.assign(new Error('运行不存在'), { status: 404 });
   // 换代：旧执行器（可能仍在等待 Agent 或模型返回）立即失效，只有新执行器能写回
   run('UPDATE runs SET generation=? WHERE id=?', (r.generation || 0) + 1, runId);
+  abortRunCalls(runId);
   if (node) run('UPDATE nodes SET status=?, error=NULL WHERE run_id=? AND key=?', 'idle', runId, node);
   else run("UPDATE nodes SET status='idle', error=NULL WHERE run_id=? AND status IN ('failed','waiting_agent')", runId);
   run("UPDATE agent_tasks SET status='cancelled' WHERE run_id=? AND status='pending'", runId);
@@ -380,7 +417,14 @@ export function fallbackStaleWaiting() {
       AND COALESCE(json_extract(r.config,'$.forced'),'')<>'agent'
       AND ((t.claimed_at IS NULL AND t.created_at < ?) OR t.claimed_at < ?)`, cut, staleClaim);
   let n = 0;
-  for (const t of rows) { try { n += run("UPDATE agent_tasks SET status='handed_over' WHERE id=? AND status='pending'", t.id).changes; } catch {} }
+  if (rows.length) {
+    tx(() => {
+      for (let i = 0; i < rows.length; i += 400) {
+        const ch = rows.slice(i, i + 400); // 批量 UPDATE（R8-P2-16）：逐条 autocommit 在积压时放大 10–50ms/条
+        n += Number(run(`UPDATE agent_tasks SET status='handed_over' WHERE status='pending' AND id IN (${ch.map(() => '?').join(',')})`, ...ch.map(t => t.id)).changes || 0);
+      }
+    });
+  }
   if (n) { console.log(`[engine] 无 Agent 会话：${n} 个等待运行交还 provider 继续`); emit('agent', 'task', { handedOver: n }); }
   return { handedOver: n };
 }
@@ -401,6 +445,7 @@ export function setRunRoute(runId, route) {
     return runSummary(q1('SELECT * FROM runs WHERE id=?', runId));
   }
   run('UPDATE runs SET config=?, generation=? WHERE id=?', S(cfg), (r.generation || 0) + 1, runId);
+  abortRunCalls(runId);
   run("UPDATE nodes SET status='idle', progress=NULL, error=NULL WHERE run_id=? AND status IN ('running','waiting_agent')", runId);
   // 等待 Agent 的运行切回模型：语义上是「交还给模型」，把待领取任务标 handed_over（而非 cancelled），便于审计与回收判断
   if (r.status === 'waiting_agent' && route === 'model') run("UPDATE agent_tasks SET status='handed_over' WHERE run_id=? AND status='pending'", runId);
@@ -418,20 +463,25 @@ export function setRunRoute(runId, route) {
 //   · 强制 Agent 或任务仍未结束 → 保持原通道重启当前节点，由新执行器重新生成任务等待接管。
 export function recoverOrphanWaiting() {
   const rows = q("SELECT * FROM runs WHERE status='waiting_agent'");
-  let n = 0, toModel = 0;
-  for (const r of rows) {
-    if (live.has(r.id) || inflight.has(r.id) || dinflight.has(r.id) || scheduled.has(r.id)) continue;
-    const cfg = J(r.config, {}) || {};
-    const task = q1('SELECT status FROM agent_tasks WHERE run_id=? AND node_key=? ORDER BY created_at DESC LIMIT 1', r.id, r.current);
-    if (task?.status === 'handed_over' && cfg.forced !== 'agent') { cfg.mode = 'model'; cfg.forced = 'model'; toModel++; }
-    run('UPDATE runs SET config=?, generation=? WHERE id=?', S(cfg), (r.generation || 0) + 1, r.id);
-    run("UPDATE nodes SET status='idle', progress=NULL, error=NULL WHERE run_id=? AND status IN ('running','waiting_agent')", r.id);
-    run("UPDATE agent_tasks SET status='cancelled' WHERE run_id=? AND status='pending'", r.id);
-    setRun(r.id, { status: 'queued', finished_at: null });
-    parked.delete(r.id);
-    enqueue(r.id, runIsDirect(q1('SELECT * FROM runs WHERE id=?', r.id)));
-    n++;
+  let n = 0, toModel = 0; const pendingEnqueue = [];
+  if (rows.length) {
+    tx(() => { // 批量事务（R8-P2-16）：每个孤儿运行原先 5 次 autocommit
+      for (const r of rows) {
+        if (live.has(r.id) || inflight.has(r.id) || dinflight.has(r.id) || scheduled.has(r.id)) continue;
+        const cfg = J(r.config, {}) || {};
+        const task = q1('SELECT status FROM agent_tasks WHERE run_id=? AND node_key=? ORDER BY created_at DESC LIMIT 1', r.id, r.current);
+        if (task?.status === 'handed_over' && cfg.forced !== 'agent') { cfg.mode = 'model'; cfg.forced = 'model'; toModel++; }
+        run('UPDATE runs SET config=?, generation=? WHERE id=?', S(cfg), (r.generation || 0) + 1, r.id);
+        abortRunCalls(r.id);
+        run("UPDATE nodes SET status='idle', progress=NULL, error=NULL WHERE run_id=? AND status IN ('running','waiting_agent')", r.id);
+        run("UPDATE agent_tasks SET status='cancelled' WHERE run_id=? AND status='pending'", r.id);
+        setRun(r.id, { status: 'queued', finished_at: null });
+        pendingEnqueue.push([r.id, runIsDirect(r)]);
+        n++;
+      }
+    });
   }
+  for (const [id, direct] of pendingEnqueue) { parked.delete(id); enqueue(id, direct); }
   if (n) { console.log(`[engine] 回收孤儿等待运行 ${n} 个（其中转 provider ${toModel} 个）`); emit('agent', 'task', { recovered: n, toModel }); }
   return { recovered: n, toModel };
 }
@@ -445,12 +495,19 @@ export function cleanupPendingAgentTasks({ olderThanHours, all = false, handover
   const cut = new Date(Date.now() - ttl * 3600e3).toISOString();
   const rows = all ? q("SELECT id, run_id FROM agent_tasks WHERE status='pending'") : q("SELECT id, run_id FROM agent_tasks WHERE status='pending' AND created_at < ?", cut);
   let cancelled = 0, handedOver = 0, boundKept = 0;
+  const freeIds = [], boundIds = [];
   for (const t of rows) {
-    if (t.run_id) {
-      if (!handoverBound) { boundKept++; continue; }
-      handedOver += run("UPDATE agent_tasks SET status='handed_over' WHERE id=? AND status='pending'", t.id).changes;
-    } else cancelled += run("UPDATE agent_tasks SET status='cancelled' WHERE id=? AND status='pending'", t.id).changes;
+    if (t.run_id) { if (!handoverBound) { boundKept++; continue; } boundIds.push(t.id); }
+    else freeIds.push(t.id);
   }
+  // 批量 UPDATE + 单事务（R8-P2-16）：逐条 autocommit 在积压数百时每条 10–50ms
+  const bulkSet = (ids, status) => {
+    if (!ids.length) return 0; let c = 0;
+    tx(() => { for (let i = 0; i < ids.length; i += 400) { const ch = ids.slice(i, i + 400); c += Number(run(`UPDATE agent_tasks SET status=? WHERE status='pending' AND id IN (${ch.map(() => '?').join(',')})`, status, ...ch).changes || 0); } });
+    return c;
+  };
+  cancelled = bulkSet(freeIds, 'cancelled');
+  handedOver = bulkSet(boundIds, 'handed_over');
   const rec = recoverOrphanWaiting();
   return { ok: true, ttlHours: ttl, cancelled, handedOver, ...(boundKept ? { boundKept } : {}), ...rec };
 }
@@ -460,6 +517,7 @@ export function cleanupPendingAgentTasks({ olderThanHours, all = false, handover
 export function skipNode(runId, key) {
   const r = q1('SELECT * FROM runs WHERE id=?', runId); if (!r) throw Object.assign(new Error('运行不存在'), { status: 404 });
   run('UPDATE runs SET generation=? WHERE id=?', (r.generation || 0) + 1, runId);
+  abortRunCalls(runId);
   run("UPDATE nodes SET status='skipped', progress=NULL WHERE run_id=? AND key=?", runId, key);
   run("UPDATE agent_tasks SET status='cancelled' WHERE run_id=? AND node_key=? AND status='pending'", runId, key);
   if (['waiting_agent', 'running', 'failed'].includes(r.status)) {
@@ -473,12 +531,15 @@ export function skipNode(runId, key) {
 // 服务重启后：恢复未完成的运行（已 done 的节点直接跳过）
 export function resumeInterrupted() {
   const rows = q(`SELECT * FROM runs WHERE status IN ('running','waiting_agent')`);
-  for (const r of rows) {
-    run("UPDATE nodes SET status='idle', progress=NULL WHERE run_id=? AND status IN ('running','waiting_agent')", r.id);
-    // 节点会从头重跑（多批次调用无断点），旧的 pending 任务与新批次可能错配，统一作废并由节点重新生成
-    run("UPDATE agent_tasks SET status='cancelled' WHERE run_id=? AND status='pending'", r.id);
-    setRun(r.id, { status: 'queued' });
-  }
+  if (rows.length) tx(() => { // 单事务批量收敛（R8-P2-16）
+    for (const r of rows) {
+      abortRunCalls(r.id);
+      run("UPDATE nodes SET status='idle', progress=NULL WHERE run_id=? AND status IN ('running','waiting_agent')", r.id);
+      // 节点会从头重跑（多批次调用无断点），旧的 pending 任务与新批次可能错配，统一作废并由节点重新生成
+      run("UPDATE agent_tasks SET status='cancelled' WHERE run_id=? AND status='pending'", r.id);
+      setRun(r.id, { status: 'queued' });
+    }
+  });
   // 直连通道按最新优先入队：手工导入的论文里最新的一批先跑
   // 普通通道：先按论文的前沿优先级（papers.meta.frontier，2 前沿 / 1 支撑 / 0 微条目，缺省 1）降序，
   // 同档内再按创建时间先进先出。此前是纯 FIFO，导致「引理级微条目」与「新反例」抢同一批槽位。
